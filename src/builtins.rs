@@ -13398,8 +13398,8 @@ pub(crate) fn exception_initialize(exc: &Value, cls: &str, args: &[Value]) -> Re
 }
 
 // The system crypt(3), as MRI calls it: in libSystem on macOS, in libcrypt
-// (libxcrypt) elsewhere.
-#[cfg_attr(not(target_vendor = "apple"), link(name = "crypt"))]
+// (libxcrypt) on glibc, in libc itself on musl.
+#[cfg_attr(not(any(target_vendor = "apple", target_env = "musl")), link(name = "crypt"))]
 extern "C" {
     fn crypt(
         key: *const std::os::raw::c_char,
