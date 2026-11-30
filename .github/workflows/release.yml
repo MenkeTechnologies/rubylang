@@ -60,7 +60,15 @@ jobs:
 
       - name: Install musl tools
         if: contains(matrix.target, 'musl') && !matrix.use_cross
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        # musl-gcc searches only musl's own include directory, which has no
+        # kernel headers, and libffi-sys's vendored tramp.c includes
+        # <linux/limits.h>. Link the libc-agnostic kernel headers in.
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools linux-libc-dev
+          inc=/usr/include/$(uname -m)-linux-musl
+          sudo ln -sfn /usr/include/linux "$inc/linux"
+          sudo ln -sfn /usr/include/asm-generic "$inc/asm-generic"
+          sudo ln -sfn /usr/include/$(uname -m)-linux-gnu/asm "$inc/asm"
 
       - name: Install cross
         if: matrix.use_cross
