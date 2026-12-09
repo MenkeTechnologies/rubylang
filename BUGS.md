@@ -2179,16 +2179,26 @@ Honest limitations of this surface:
   zone's first transition** (a negative year) takes the tz database's LMT
   offset, where MRI substitutes the offset of a nearby representable year.
 - **`Date`** (available without `require "date"`, which is accepted as a no-op).
-  `Date.new`/`civil`, `Date.today`, `Date.jd`, and `Date.parse` (ISO
-  `YYYY-MM-DD` / `YYYY/MM/DD` only — MRI's lenient free-form parsing is not
-  modeled) construct dates. Field readers (`year`/`month`/`day`/`wday`/`yday`/
-  `cwday`/`jd`/`leap?`), `to_s`/`iso8601`, `inspect` (Julian-day form),
-  `strftime`, day/month/year arithmetic (`+`/`-`/`next_day`/`prev_day`/
-  `next_month`/`prev_month`/`>>`/`<<` with last-day clamping), `Date - Date →
-  Rational`, and comparison/sort all work over the same proleptic-Gregorian
-  calendar as `Time`. `Date#>>` accepts a fractional argument
-  (`Date.new(2020,1,31) >> 1.5` is 2020-02-29, as in MRI). Day and month
-  names are English whatever the locale, as in MRI (see Locale above).
+  The calendar is a port of `date_core.c`: a Julian Day Number viewed through
+  `Date::ITALY`, so days before 1582-10-15 are proleptic Julian and the ten
+  skipped days are invalid. `Date.new`/`civil` (negative month/day count from
+  the end), `ordinal`, `commercial`, `jd`, `today` (local zone), the
+  `valid_*?`/`leap?`/`gregorian_leap?`/`julian_leap?` predicates, `strptime`/
+  `_strptime` (a port of `date__strptime` and MRI's fragment completion; the
+  `%Z` "… standard time" spelling and named-zone offsets beyond UTC/GMT are not
+  recognised) and `iso8601`/`_iso8601` (a port of `date__iso8601`). An
+  impossible date raises `Date::Error` (an `ArgumentError`). Instances answer
+  the field readers (`year`…`yday`, `cwyear`/`cweek`/`cwday`, `jd`/`mjd`/`ajd`/
+  `amjd`/`ld`, `start`, `julian?`/`gregorian?`), `to_s`/`iso8601`/`xmlschema`/
+  `rfc3339`/`rfc2822`/`httpdate`/`asctime`/`jisx0301`, `strftime` (the `Time`
+  formatter plus `%Q`), `step`/`upto`/`downto`, Date ranges, day and month
+  arithmetic (`>>`/`<<` pull the day back to the end of a shorter month), and
+  key a Hash/Set/`uniq` by their day. Remaining differences: **`Date.parse`**
+  accepts only `YYYY-MM-DD` / `YYYY/MM/DD` (MRI's free-form `date__parse` is
+  not ported); **fractional days** are not carried, so `Date + Rational(1, 2)`
+  raises and `Date - 1.5` truncates; a non-`ITALY` start argument is ignored;
+  `marshal_dump` is absent. Day and month names are English whatever the
+  locale, as in MRI (see Locale above).
 - **`DateTime`** (also available without `require "date"`; it is a `Date`
   subclass carrying a time of day). `DateTime.new`/`civil` (year through second),
   `DateTime.now` (UTC here), `DateTime.jd`, and `DateTime.parse` (ISO8601

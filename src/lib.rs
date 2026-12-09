@@ -16,6 +16,7 @@ pub mod cache;
 pub mod cli;
 pub mod compiler;
 pub mod dap;
+pub mod date_core;
 pub mod embed;
 pub mod encoding_table;
 pub mod erb;

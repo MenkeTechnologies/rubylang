@@ -8854,3 +8854,50 @@ def t; p yield; rescue => e; p e; end
 t { [3] - 4 }; t { [3] & 4 }; t { [3] | 4 }; t { [3] + 4 }; t { [3].difference(4) }; t { [3].union(4) }; t { [3].intersection([3], 4) }; t { [3] - nil }
 o = Object.new; def o.to_ary = [3]; t { [3, 4] & o }; t { [3, 4].difference(o) }; t { [3, 4].union(o) }
 b = Object.new; def b.to_ary = 5; t { [3] & b }
+#==#
+# ── Date: date_core.c calendar — Julian before the 1582 reform, negative month/day fields, invalid civil dates raise Date::Error ──
+require 'date'
+def t; p yield; rescue => e; p e; end
+t { Date.new(2024, 2, -1) }; t { Date.new(2024, -1, -1) }; t { Date.new(2023, 2, 29) }; t { Date.new(2024, 13, 1) }
+t { Date.new }; t { Date.new(-1, 1, 1) }; t { Date.new(1582, 10, 4) + 1 }; t { Date.new(1582, 10, 10) }
+t { [Date.valid_date?(2023, 2, 29), Date.valid_date?(2024, 2, -1), Date.valid_civil?(2024, 2, 29)] }
+t { [Date.leap?(2000), Date.gregorian_leap?(1900), Date.julian_leap?(1900)] }
+t { [Date.ordinal(2024, 60), Date.ordinal(2023, -1), Date.commercial(2024, 1, 1), Date.commercial(2020, 53, 7)] }
+t { Date.commercial(2023, 53, 1) }
+t { [Date.valid_ordinal?(2023, 366), Date.valid_commercial?(2020, 53, 1)] }
+d = Date.new(2024, 3, 15)
+t { [d.mjd, d.ajd, d.amjd, d.ld, d.cweek, d.cwyear, d.cwday, d.yday, d.day_fraction, d.start, d.julian?, d.gregorian?] }
+t { [Date.new(1500, 3, 1).julian?, Date.new(1500, 3, 1).leap?, Date.new(1500, 3, 1).yday, Date.new(1500, 3, 1).wday] }
+t { [Date::ITALY, Date::ENGLAND, Date::ABBR_DAYNAMES, Date::MONTHNAMES.first(3), Date::ABBR_MONTHNAMES[12], Date::DAYNAMES.frozen?] }
+begin; Date.new(2023, 2, 30); rescue ArgumentError => e; p e.class, e.class.superclass, e.message; end
+#==#
+# ── Date: iteration (step/upto/downto, Date ranges), value-keyed Hash/uniq, month arithmetic, string forms ──
+require 'date'
+def t; p yield; rescue => e; p e; end
+d = Date.new(2024, 3, 15)
+t { d.step(d + 6, 2).map(&:to_s) }; t { d.step(d - 3, -1).map(&:day) }; t { d.upto(d + 2).map(&:day) }; t { d.downto(d - 2).map(&:day) }
+acc = []; p d.upto(d + 1) { |x| acc << x.mday }.equal?(d), acc
+t { (Date.new(2024, 1, 1)..Date.new(2024, 1, 5)).count }; t { (Date.new(2024, 1, 1)...Date.new(2024, 1, 5)).map(&:wday) }
+t { [d === Date.new(2024, 3, 15), d.eql?(Date.new(2024, 3, 15)), d.hash == Date.new(2024, 3, 15).hash, d.to_date.equal?(d)] }
+h = { d => 1 }; p h[Date.new(2024, 3, 15)], h.keys.first.class, [d, Date.new(2024, 3, 15), d + 1].uniq.size
+t { [Date.new(2024, 1, 31) >> 1, Date.new(2024, 3, 31) << 1, Date.new(2024, 2, 29).next_year, d.next_month(11), d.prev_year(4)] }
+t { [d.iso8601, d.xmlschema, d.rfc3339, d.rfc2822, d.httpdate, d.asctime, d.ctime, d.jisx0301, Date.new(1900, 1, 1).jisx0301] }
+t { d.strftime("%F %D %u %V %G %U %W %C %y %-d %e %^a %^B %s %Q %j %Z %z %%Q") }
+t { [d.to_datetime, d.to_datetime.class, d - Date.new(2024, 1, 1), (d - Date.new(2024, 1, 1)).class] }
+t { [d <=> 2460385, d <=> 2460384, d <=> "x"] }
+#==#
+# ── Date.strptime / Date._strptime / Date.iso8601: MRI's date__strptime directives and fragment completion ──
+require 'date'
+def t; p yield; rescue => e; p e; end
+t { Date.strptime("03/15/2024", "%m/%d/%Y") }; t { Date.strptime("x", "%Y") }; t { Date.strptime("2024-03-15x", "%Y-%m-%d") }
+t { Date.strptime("2024", "%Y") }; t { Date.strptime("2024 60", "%Y %j") }; t { Date.strptime("Mar 5 2024", "%b %d %Y") }
+t { Date.strptime("march 5 2024", "%B %e %Y") }; t { Date.strptime("Fri 15 March 24", "%a %d %B %y") }; t { Date.strptime("15.03.69", "%d.%m.%y") }
+t { Date.strptime("2024-03-15") }; t { Date.strptime("2024-W11-5", "%G-W%V-%u") }; t { Date.strptime("  2024-3-5", "%Y-%m-%d") }
+t { Date.strptime("03/15/24", "%D") }; t { Date.strptime("2024-02-30", "%Y-%m-%d") }; t { Date.strptime("20240315", "%Y%m%d") }
+t { Date.strptime("1/2/2024 10:11 PM", "%m/%d/%Y %I:%M %p") }; t { Date.strptime("%2024", "%%%Y") }; t { Date.strptime("2001 04 6", "%Y %U %w") }
+t { Date.strptime("2001 05 6", "%Y %W %u") }; t { Date.strptime("sat3feb01", "%a%d%b%y") }; t { Date.strptime("1710460800", "%s") }
+t { Date._strptime("2001-02-03T04:05:06.5+09:00", "%Y-%m-%dT%H:%M:%S.%N%z") }; t { Date._strptime("x", "%Y") }
+t { Date._strptime("10 pm extra", "%I %p") }; t { Date._strptime("1710460800123", "%Q") }
+t { [Date.iso8601("20240315"), Date.iso8601("2024-075"), Date.iso8601("2024-W11-5"), Date.iso8601("2024075"), Date.iso8601("2024W115")] }
+t { Date.iso8601("x") }; t { Date.iso8601("2024-02-30") }
+t { Date._iso8601("2024-03-15T10:20:30.25Z") }; t { Date._iso8601("--0315") }; t { Date._iso8601("10:20") }; t { Date._iso8601("1020+0900") }

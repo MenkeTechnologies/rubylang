@@ -2440,7 +2440,7 @@ pub(crate) fn dispatch_by_type(
         "Set" => dispatch_set(recv, name, args, block),
         "Time" => dispatch_time(recv, name, args),
         "Binding" => dispatch_binding(recv, name, args),
-        "Date" => dispatch_date(recv, name, args),
+        "Date" => dispatch_date(recv, name, args, block),
         "DateTime" => dispatch_datetime(recv, name, args),
         "Enumerator" => dispatch_enumerator(recv, name, args, block),
         "Enumerator::ArithmeticSequence" => dispatch_arith_seq(recv, name, args, block),
@@ -5092,36 +5092,128 @@ fn dispatch_classref(
             return r;
         }
     }
-    // `Date` constructors (proleptic Gregorian). `Date.new(y, m, d)`,
-    // `Date.today` (from the system clock), `Date.parse(str)` for ISO dates,
-    // and `Date.jd(n)` from a Julian Day Number.
+    // `Date` constructors and calendar predicates, on MRI's `date_core.c`
+    // calendar (Julian before `Date::ITALY`, Gregorian from it). A field that
+    // names no day raises `Date::Error`.
     if cls == "Date" {
+        use crate::date_core as dc;
+        let int_at = |i: usize, dflt: i64| args.get(i).map(as_i).unwrap_or(dflt);
+        let new_jd = |jd: Option<i64>| match jd {
+            Some(jd) => Ok(with_host(|h| h.new_date(jd - crate::host::UNIX_EPOCH_JDN))),
+            None => Err(raise_exc("Date::Error", "invalid date")),
+        };
         match name {
             "new" | "civil" => {
-                let g = |i: usize, dflt: i64| args.get(i).map(as_i).unwrap_or(dflt);
-                let (y, mo, d) = (g(0, -4712), g(1, 1), g(2, 1));
-                return Ok(with_host(|h| {
-                    let days = crate::host::days_from_civil(y, mo, d);
-                    h.new_date(days)
-                }));
+                return new_jd(dc::valid_civil(
+                    int_at(0, -4712),
+                    int_at(1, 1),
+                    int_at(2, 1),
+                    dc::ITALY,
+                ));
             }
-            "today" => {
-                let days = (now_epoch_secs() / 86_400.0).floor() as i64;
-                return Ok(with_host(|h| h.new_date(days)));
+            "ordinal" => {
+                return new_jd(dc::valid_ordinal(int_at(0, -4712), int_at(1, 1), dc::ITALY))
+            }
+            "commercial" => {
+                return new_jd(dc::valid_commercial(
+                    int_at(0, -4712),
+                    int_at(1, 1),
+                    int_at(2, 1),
+                    dc::ITALY,
+                ));
+            }
+            "valid_date?" | "valid_civil?" => {
+                return Ok(Value::Bool(
+                    dc::valid_civil(int_at(0, 0), int_at(1, 0), int_at(2, 0), dc::ITALY).is_some(),
+                ));
+            }
+            "valid_ordinal?" => {
+                return Ok(Value::Bool(
+                    dc::valid_ordinal(int_at(0, 0), int_at(1, 0), dc::ITALY).is_some(),
+                ));
+            }
+            "valid_commercial?" => {
+                return Ok(Value::Bool(
+                    dc::valid_commercial(int_at(0, 0), int_at(1, 0), int_at(2, 0), dc::ITALY)
+                        .is_some(),
+                ));
+            }
+            "valid_jd?" => {
+                return Ok(Value::Bool(!matches!(
+                    args.first(),
+                    None | Some(Value::Undef)
+                )))
+            }
+            "leap?" | "gregorian_leap?" => {
+                return Ok(Value::Bool(dc::gregorian_leap(int_at(0, 0))))
+            }
+            "julian_leap?" => return Ok(Value::Bool(dc::julian_leap(int_at(0, 0)))),
+            "today" => return new_jd(Some(today_jd())),
+            "_strptime" => {
+                let s = args.first().map(arg_str).unwrap_or_default();
+                let fmt = args.get(1).map(arg_str).unwrap_or_else(|| "%F".into());
+                return Ok(date_frags_hash(crate::date_core::strptime(&s, &fmt)));
             }
             "jd" => {
-                let jd = args
-                    .first()
-                    .map(as_i)
-                    .unwrap_or(crate::host::UNIX_EPOCH_JDN);
+                let jd = args.first().map(as_i).unwrap_or(0);
                 return Ok(with_host(|h| h.new_date(jd - crate::host::UNIX_EPOCH_JDN)));
             }
             "parse" => {
                 let s = with_host(|h| h.as_str(&args[0]).unwrap_or_default());
                 return match parse_iso_date(&s) {
                     Some(days) => Ok(with_host(|h| h.new_date(days))),
-                    None => Err(raise_exc("ArgumentError", "invalid date")),
+                    None => Err(raise_exc("Date::Error", "invalid date")),
                 };
+            }
+            "iso8601" | "_iso8601" => {
+                let s = args
+                    .first()
+                    .map(arg_str)
+                    .unwrap_or_else(|| "-4712-01-01".into());
+                let frags = dc::iso8601(&s);
+                if name == "_iso8601" {
+                    return Ok(date_frags_hash(Some(frags)));
+                }
+                return new_jd(dc::jd_from_frags(&frags, today_jd(), dc::ITALY));
+            }
+            "strptime" => {
+                let s = args
+                    .first()
+                    .map(arg_str)
+                    .unwrap_or_else(|| "-4712-01-01".into());
+                let fmt = args.get(1).map(arg_str).unwrap_or_else(|| "%F".into());
+                return new_jd(date_strptime(&s, &fmt));
+            }
+            "ITALY" => return Ok(Value::Int(dc::ITALY as i64)),
+            "ENGLAND" => return Ok(Value::Int(dc::ENGLAND as i64)),
+            "GREGORIAN" => return Ok(Value::Float(f64::NEG_INFINITY)),
+            "JULIAN" => return Ok(Value::Float(f64::INFINITY)),
+            "MONTHNAMES" | "ABBR_MONTHNAMES" | "DAYNAMES" | "ABBR_DAYNAMES" => {
+                let abbr = name.starts_with("ABBR_");
+                let full: &[&str] = if name.ends_with("MONTHNAMES") {
+                    &MON_FULL
+                } else {
+                    &WDAY_FULL
+                };
+                let mut items: Vec<Value> = full
+                    .iter()
+                    .map(|n| {
+                        new_str(if abbr {
+                            n[..3].to_string()
+                        } else {
+                            n.to_string()
+                        })
+                    })
+                    .collect();
+                if name.ends_with("MONTHNAMES") {
+                    items.insert(0, Value::Undef);
+                }
+                for v in &items {
+                    with_host(|h| h.freeze_value(v));
+                }
+                let arr = new_arr(items);
+                with_host(|h| h.freeze_value(&arr));
+                return Ok(arr);
             }
             _ => {}
         }
@@ -23358,10 +23450,11 @@ fn parse_iso_date(s: &str) -> Option<i64> {
     let y: i64 = parts[0].parse().ok()?;
     let m: i64 = parts[1].parse().ok()?;
     let d: i64 = parts[2].get(..2).unwrap_or(parts[2]).parse().ok()?;
-    if !(1..=12).contains(&m) || d < 1 || d > crate::host::days_in_month(y, m) {
+    if m < 1 || d < 1 {
         return None;
     }
-    Some(crate::host::days_from_civil(y, m, d))
+    crate::date_core::valid_civil(y, m, d, crate::date_core::ITALY)
+        .map(|jd| jd - crate::host::UNIX_EPOCH_JDN)
 }
 
 /// Shift a day count by `delta` calendar months, clamping the day to the last
@@ -23376,25 +23469,154 @@ fn date_add_months(days: i64, delta: i64) -> i64 {
     crate::host::days_from_civil(ny, nm, nd)
 }
 
-/// `Date` instance methods (proleptic Gregorian, no time-of-day). Field readers
-/// reuse `time_fields`; arithmetic operators also route here (with the native
-/// `+`/`-`/`<`/`>` forms handled in `Host::num_op`).
-fn dispatch_date(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
+/// Today's Julian Day Number in the local zone (`Date.today`).
+fn today_jd() -> i64 {
+    let secs = now_epoch_secs().floor() as i64;
+    let (off, _, _) = crate::rtime::local_info(secs);
+    (secs + off).div_euclid(86_400) + crate::host::UNIX_EPOCH_JDN
+}
+
+/// `Date.strptime(str, fmt)`: the JD the parsed fragments name.
+fn date_strptime(s: &str, fmt: &str) -> Option<i64> {
+    let frags = crate::date_core::strptime(s, fmt)?;
+    crate::date_core::jd_from_frags(&frags, today_jd(), crate::date_core::ITALY)
+}
+
+/// `Date._strptime(str, fmt)`: the fragment Hash, or nil on a mismatch.
+fn date_frags_hash(frags: Option<crate::date_core::Frags>) -> Value {
+    use crate::date_core::Frag;
+    let Some(frags) = frags else {
+        return Value::Undef;
+    };
+    let map: IndexMap<RKey, Value> = frags
+        .0
+        .into_iter()
+        .map(|(k, v)| {
+            let v = match v {
+                Frag::Int(n) => Value::Int(n),
+                Frag::Rat(n, d) => with_host(|h| {
+                    h.new_rational(num_rational::BigRational::new(n.into(), d.into()))
+                }),
+                Frag::Str(s) => new_str(s),
+            };
+            (RKey::Sym(k.to_string()), v)
+        })
+        .collect();
+    with_host(|h| h.new_hash(map))
+}
+
+/// The broken-down fields of a `Date` as a UTC midnight, for `strftime`. The
+/// zone name is `+00:00`, which is what a `Date`'s `%Z` prints.
+fn date_vtm(jd: i64) -> crate::rtime::Vtm {
+    use crate::date_core as dc;
+    let (year, mon, mday) = dc::jd_to_civil(jd, dc::ITALY);
+    let days = jd - crate::host::UNIX_EPOCH_JDN;
+    crate::rtime::Vtm {
+        year,
+        mon,
+        mday,
+        hour: 0,
+        min: 0,
+        sec: 0,
+        wday: dc::jd_to_wday(jd),
+        yday: dc::jd_to_ordinal(jd, dc::ITALY).1,
+        isdst: false,
+        utc_offset: 0,
+        zone: Some("+00:00".to_string()),
+        utc: false,
+        subsec: num_rational::BigRational::zero(),
+        epoch: num_bigint::BigInt::from(days * 86_400),
+    }
+}
+
+/// `Date#strftime`, which is `Time#strftime` plus `%Q` (milliseconds since
+/// the epoch), as MRI's `date_strftime.c` adds it.
+fn date_strftime(fmt: &str, jd: i64) -> Result<String, String> {
+    let ms = (jd - crate::host::UNIX_EPOCH_JDN) * 86_400_000;
+    let mut expanded = String::with_capacity(fmt.len());
+    let mut it = fmt.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '%' {
+            match it.peek() {
+                Some('%') => {
+                    it.next();
+                    expanded.push_str("%%");
+                    continue;
+                }
+                Some('Q') => {
+                    it.next();
+                    expanded.push_str(&ms.to_string());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        expanded.push(c);
+    }
+    crate::rtime::strftime(&expanded, &date_vtm(jd))
+}
+
+/// `Date` instance methods, on MRI's `date_core.c` calendar (Julian before
+/// `Date::ITALY`, Gregorian from it). A `Date` here is a whole day: the
+/// arithmetic operators take Integer day counts.
+fn dispatch_date(
+    recv: &Value,
+    name: &str,
+    args: &[Value],
+    block: Option<Value>,
+) -> Result<Value, String> {
+    use crate::date_core as dc;
     let days = with_host(|h| h.date_days(recv).unwrap_or(0));
-    let (y, mo, d) = crate::host::civil_from_days(days);
-    // Reuse the UTC breakdown for wday/yday (time-of-day is always zero).
-    let (_, _, _, _, _, _, wday, yday, _) = with_host(|h| h.time_fields(days as f64 * 86_400.0));
-    let arg_days = |i: usize, dflt: i64| args.get(i).map(as_i).unwrap_or(dflt);
+    let jd = days + crate::host::UNIX_EPOCH_JDN;
+    let (y, mo, d) = dc::jd_to_civil(jd, dc::ITALY);
+    let wday = dc::jd_to_wday(jd);
+    let arg_n = |i: usize, dflt: i64| args.get(i).map(as_i).unwrap_or(dflt);
+    let date_at = |jd: i64| with_host(|h| h.new_date(jd - crate::host::UNIX_EPOCH_JDN));
+    let months = |n: i64| match dc::add_months(jd, n, dc::ITALY) {
+        Some(jd) => Ok(date_at(jd)),
+        None => Err(raise_exc("Date::Error", "invalid date")),
+    };
+    let fmt = |f: &str| -> Result<Value, String> {
+        date_strftime(f, jd)
+            .map(new_str)
+            .map_err(|m| raise_exc("ArgumentError", &m))
+    };
+    let other_jd =
+        |v: &Value| with_host(|h| h.date_days(v)).map(|d| d + crate::host::UNIX_EPOCH_JDN);
     match name {
         "year" => Ok(Value::Int(y)),
         "month" | "mon" => Ok(Value::Int(mo)),
         "day" | "mday" => Ok(Value::Int(d)),
         "wday" => Ok(Value::Int(wday)),
-        "yday" => Ok(Value::Int(yday)),
-        // ISO weekday: Monday=1..Sunday=7.
-        "cwday" => Ok(Value::Int(if wday == 0 { 7 } else { wday })),
-        "jd" => Ok(Value::Int(days + crate::host::UNIX_EPOCH_JDN)),
-        "leap?" => Ok(Value::Bool(crate::host::is_leap_year(y))),
+        "yday" => Ok(Value::Int(dc::jd_to_ordinal(jd, dc::ITALY).1)),
+        "cwyear" => Ok(Value::Int(dc::jd_to_commercial(jd, dc::ITALY).0)),
+        "cweek" => Ok(Value::Int(dc::jd_to_commercial(jd, dc::ITALY).1)),
+        "cwday" => Ok(Value::Int(dc::jd_to_commercial(jd, dc::ITALY).2)),
+        "jd" => Ok(Value::Int(jd)),
+        // Modified / Lilian Day Numbers, and the astronomical JD (noon-based,
+        // so a civil midnight is half a day before it).
+        "mjd" => Ok(Value::Int(jd - 2_400_001)),
+        "ld" => Ok(Value::Int(jd - 2_299_160)),
+        "ajd" => Ok(with_host(|h| {
+            h.new_rational(num_rational::BigRational::new(
+                (2 * jd - 1).into(),
+                2.into(),
+            ))
+        })),
+        "amjd" => Ok(with_host(|h| {
+            h.new_rational(num_rational::BigRational::from_integer(
+                (jd - 2_400_001).into(),
+            ))
+        })),
+        "day_fraction" => Ok(Value::Int(0)),
+        "start" => Ok(Value::Float(dc::ITALY)),
+        "julian?" => Ok(Value::Bool((jd as f64) < dc::ITALY)),
+        "gregorian?" => Ok(Value::Bool((jd as f64) >= dc::ITALY)),
+        "leap?" => Ok(Value::Bool(if (jd as f64) < dc::ITALY {
+            dc::julian_leap(y)
+        } else {
+            dc::gregorian_leap(y)
+        })),
         "sunday?" => Ok(Value::Bool(wday == 0)),
         "monday?" => Ok(Value::Bool(wday == 1)),
         "tuesday?" => Ok(Value::Bool(wday == 2)),
@@ -23402,64 +23624,138 @@ fn dispatch_date(recv: &Value, name: &str, args: &[Value]) -> Result<Value, Stri
         "thursday?" => Ok(Value::Bool(wday == 4)),
         "friday?" => Ok(Value::Bool(wday == 5)),
         "saturday?" => Ok(Value::Bool(wday == 6)),
-        "to_s" | "iso8601" => Ok(with_host(|h| {
-            let s = h.date_to_s(days);
-            h.new_string(s)
-        })),
+        "to_s" | "iso8601" | "xmlschema" => fmt("%Y-%m-%d"),
         "inspect" => Ok(with_host(|h| {
             let s = h.date_inspect(days);
             h.new_string(s)
         })),
+        "rfc3339" => fmt("%Y-%m-%dT%H:%M:%S%:z"),
+        "rfc2822" | "rfc822" => fmt("%a, %-d %b %Y %T %z"),
+        "httpdate" => fmt("%a, %d %b %Y %T GMT"),
+        "asctime" | "ctime" => fmt("%a %b %e %H:%M:%S %Y"),
+        // `jisx0301_date_format`: the Japanese era letter and year from Meiji on.
+        "jisx0301" => {
+            const ERAS: [(i64, char, i64); 5] = [
+                (2_405_160, 'M', 1867),
+                (2_419_614, 'T', 1911),
+                (2_424_875, 'S', 1925),
+                (2_447_535, 'H', 1988),
+                (2_458_605, 'R', 2018),
+            ];
+            match ERAS.iter().rev().find(|(start, _, _)| jd >= *start) {
+                Some((_, c, base)) => fmt(&format!("{c}{:02}.%m.%d", y - base)),
+                None => fmt("%Y-%m-%d"),
+            }
+        }
         "strftime" => {
-            let fmt = with_host(|h| h.as_str(&args[0]).unwrap_or_default());
-            let f = with_host(|h| h.time_fields(days as f64 * 86_400.0));
-            Ok(with_host(|h| {
-                let s = time_strftime(&fmt, f, days as f64 * 86_400.0);
-                h.new_string(s)
-            }))
+            let f = match args.first() {
+                None => "%F".to_string(),
+                Some(a) => match with_host(|h| h.as_str(a)) {
+                    Some(s) => s,
+                    None => {
+                        let cls = with_host(|h| h.class_of(a));
+                        return Err(raise_exc(
+                            "TypeError",
+                            &format!("no implicit conversion of {cls} into String"),
+                        ));
+                    }
+                },
+            };
+            fmt(&f)
         }
-        "next_day" | "succ" => Ok(with_host(|h| h.new_date(days + arg_days(0, 1)))),
-        "prev_day" => Ok(with_host(|h| h.new_date(days - arg_days(0, 1)))),
-        "next_month" => Ok(with_host(|h| {
-            h.new_date(date_add_months(days, arg_days(0, 1)))
-        })),
-        "prev_month" => Ok(with_host(|h| {
-            h.new_date(date_add_months(days, -arg_days(0, 1)))
-        })),
-        ">>" => Ok(with_host(|h| {
-            h.new_date(date_add_months(days, arg_days(0, 1)))
-        })),
-        "<<" => Ok(with_host(|h| {
-            h.new_date(date_add_months(days, -arg_days(0, 1)))
-        })),
-        "next_year" => Ok(with_host(|h| {
-            h.new_date(date_add_months(days, 12 * arg_days(0, 1)))
-        })),
-        "prev_year" => Ok(with_host(|h| {
-            h.new_date(date_add_months(days, -12 * arg_days(0, 1)))
-        })),
-        "+" => Ok(with_host(|h| h.new_date(days + as_i(&args[0])))),
-        "-" => {
-            if let Some(other) = with_host(|h| h.date_days(&args[0])) {
-                Ok(with_host(|h| {
-                    let r = num_rational::BigRational::from(num_bigint::BigInt::from(days - other));
-                    h.new_rational(r)
-                }))
+        "to_date" => Ok(recv.clone()),
+        "to_datetime" => Ok(with_host(|h| h.new_datetime(days as f64 * 86_400.0))),
+        // `Date#to_time`: local midnight of the same civil day.
+        "to_time" => time_class_method("local", &[Value::Int(y), Value::Int(mo), Value::Int(d)])
+            .unwrap_or_else(|| Err(raise_exc("ArgumentError", "invalid date"))),
+        "next_day" | "succ" | "next" => Ok(date_at(jd + arg_n(0, 1))),
+        "prev_day" => Ok(date_at(jd - arg_n(0, 1))),
+        "next_month" | ">>" => months(arg_n(0, 1)),
+        "prev_month" | "<<" => months(-arg_n(0, 1)),
+        "next_year" => months(12 * arg_n(0, 1)),
+        "prev_year" => months(-12 * arg_n(0, 1)),
+        "+" => Ok(date_at(jd + as_i(&args[0]))),
+        "-" => match other_jd(&args[0]) {
+            Some(o) => Ok(with_host(|h| {
+                h.new_rational(num_rational::BigRational::from_integer((jd - o).into()))
+            })),
+            None => Ok(date_at(jd - as_i(&args[0]))),
+        },
+        "<=>" => Ok(match other_jd(&args[0]) {
+            Some(o) => Value::Int(jd.cmp(&o) as i64),
+            None => match &args[0] {
+                // A Numeric compares against the astronomical JD.
+                Value::Int(n) => Value::Int((2 * jd - 1).cmp(&(2 * n)) as i64),
+                _ => Value::Undef,
+            },
+        }),
+        "==" => Ok(Value::Bool(other_jd(&args[0]) == Some(jd))),
+        // `Date#===`: the same calendar day.
+        "===" => Ok(Value::Bool(other_jd(&args[0]) == Some(jd))),
+        "eql?" => Ok(Value::Bool(other_jd(&args[0]) == Some(jd))),
+        "hash" => Ok(Value::Int(with_host(|h| h.value_hash(recv)))),
+        // `d_lite_step` / `upto` / `downto`: yield each day from self toward
+        // the limit, by `step` days; block-less, an Enumerator over the same.
+        "step" | "upto" | "downto" => {
+            let Some(limit) = args.first().and_then(other_jd) else {
+                return Err(raise_exc(
+                    "ArgumentError",
+                    &format!(
+                        "wrong number of arguments (given {}, expected 1)",
+                        args.len()
+                    ),
+                ));
+            };
+            let by = match name {
+                "upto" => 1,
+                "downto" => -1,
+                _ => arg_n(1, 1),
+            };
+            let mut days_seq = Vec::new();
+            let mut cur = jd;
+            if by == 0 {
+                if block.is_none() {
+                    return Err(raise_exc("ArgumentError", "step can't be 0"));
+                }
             } else {
-                Ok(with_host(|h| h.new_date(days - as_i(&args[0]))))
+                while (by > 0 && cur <= limit) || (by < 0 && cur >= limit) {
+                    days_seq.push(cur);
+                    cur += by;
+                }
+            }
+            match block {
+                Some(b) => {
+                    loop {
+                        if by == 0 {
+                            call_proc(&b, &[date_at(jd)])?;
+                        } else {
+                            let Some(j) = days_seq.first().copied() else {
+                                break;
+                            };
+                            days_seq.remove(0);
+                            call_proc(&b, &[date_at(j)])?;
+                        }
+                        if has_pending_signal() {
+                            break;
+                        }
+                    }
+                    Ok(recv.clone())
+                }
+                None => {
+                    let vals = days_seq.into_iter().map(date_at).collect();
+                    own_enum(
+                        Ok(with_host(|h| {
+                            let e = h.new_enumerator(vals, "each");
+                            h.set_enum_size_fn(&e, None, vec![]);
+                            e
+                        })),
+                        recv,
+                        name,
+                        args,
+                    )
+                }
             }
         }
-        "<=>" => {
-            if let Some(other) = with_host(|h| h.date_days(&args[0])) {
-                Ok(Value::Int((days.cmp(&other) as i64).signum()))
-            } else {
-                Ok(Value::Undef)
-            }
-        }
-        "==" => Ok(Value::Bool(
-            with_host(|h| h.date_days(&args[0])) == Some(days),
-        )),
-        "hash" => Ok(Value::Int(days)),
         _ => Err(raise_exc(
             "NoMethodError",
             &format!("undefined method '{name}' for an instance of Date"),
@@ -25649,7 +25945,8 @@ fn dispatch_obj_range(
 }
 
 /// `discrete_object_p`: `v` has a `succ` — a written one on a user object,
-/// else the reference interpreter's own table.
+/// else the reference interpreter's own table (which does not cover the
+/// `date` extension, so a `Date` is named here).
 fn discrete_object_p(v: &Value) -> bool {
     with_host(|h| match h.object_class(v) {
         Some(cls) => {
@@ -25657,9 +25954,8 @@ fn discrete_object_p(v: &Value) -> bool {
                 || h.find_define_method(&cls, "succ").is_some()
         }
         None => h.builtin_owner(v, "succ").is_some(),
-    })
+    }) || with_host(|h| h.date_days(v).is_some())
 }
-
 /// `linear_object_p`: a number or a Time — an endpoint `Range#include?`
 /// compares against rather than walks.
 fn linear_object_p(v: &Value) -> bool {

@@ -3122,6 +3122,8 @@ impl RubyHost {
         match self.obj(v) {
             // A Time keys by its instant (`Time#hash`/`#eql?`), not identity.
             Some(RObj::Time(_)) => true,
+            // A Date keys by its day (`Date#hash`/`#eql?`).
+            Some(RObj::Date { .. }) => true,
             Some(RObj::Object { class, .. }) if !self.is_struct_class(class) => {
                 self.find_method_owner(class, "hash").is_some()
                     || self.find_define_method(class, "hash").is_some()
@@ -3886,8 +3888,9 @@ impl RubyHost {
     }
     /// `Date#to_s` / `#iso8601`: `YYYY-MM-DD`.
     pub fn date_to_s(&self, days: i64) -> String {
-        let (y, m, d) = civil_from_days(days);
-        format!("{y:04}-{m:02}-{d:02}")
+        let (y, m, d) =
+            crate::date_core::jd_to_civil(days + UNIX_EPOCH_JDN, crate::date_core::ITALY);
+        format!("{}-{m:02}-{d:02}", crate::date_core::fmt_year(y))
     }
     /// `Date#inspect`: `#<Date: YYYY-MM-DD ((JDNj,0s,0n),+0s,2299161j)>` — the
     /// Julian Day Number plus the fixed Gregorian-reform day, matching MRI.
@@ -8202,6 +8205,7 @@ impl RubyHost {
                 | "Time"
                 | "Date"
                 | "DateTime"
+                | "Date::Error"
                 | "Math"
                 // The `Errno` namespace itself, so `Errno::ENOENT` resolves as a
                 // constant path rather than dispatching `ENOENT` on nil.
@@ -10528,6 +10532,11 @@ impl RubyHost {
             t.secs.hash(&mut hasher);
             return hasher.finish() as i64;
         }
+        if let Some(RObj::Date { days }) = self.obj(v) {
+            "Date".hash(&mut hasher);
+            days.hash(&mut hasher);
+            return hasher.finish() as i64;
+        }
         self.to_key(v).hash(&mut hasher);
         hasher.finish() as i64
     }
@@ -10655,7 +10664,9 @@ impl RubyHost {
                 // its key must hand the object itself back: keyed as its debug
                 // string, `{obj => 1}.keys.first` answered the String "Obj(93)",
                 // `p` printed that string, and a same-spelled String key collided.
-                Some(RObj::Object { .. } | RObj::Proc { .. } | RObj::Time(_)) => match v {
+                Some(
+                    RObj::Object { .. } | RObj::Proc { .. } | RObj::Time(_) | RObj::Date { .. },
+                ) => match v {
                     Value::Obj(id) => {
                         RKey::Identity(self.user_key_canon.get(id).copied().unwrap_or(*id))
                     }
@@ -12433,6 +12444,7 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         "UncaughtThrowError" => "ArgumentError",
         "EOFError" => "IOError",
         "KeyError" | "StopIteration" => "IndexError",
+        "Date::Error" => "ArgumentError",
         "ClosedQueueError" => "StopIteration",
         "NoMethodError" => "NameError",
         "FloatDomainError" => "RangeError",
