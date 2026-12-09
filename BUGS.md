@@ -2196,8 +2196,7 @@ Honest limitations of this surface:
   key a Hash/Set/`uniq` by their day. Remaining differences: **`Date.parse`**
   accepts only `YYYY-MM-DD` / `YYYY/MM/DD` (MRI's free-form `date__parse` is
   not ported); **fractional days** are not carried, so `Date + Rational(1, 2)`
-  raises and `Date - 1.5` truncates; a non-`ITALY` start argument is ignored;
-  `marshal_dump` is absent. Day and month names are English whatever the
+  raises and `Date - 1.5` truncates; a non-`ITALY` start argument is ignored. Day and month names are English whatever the
   locale, as in MRI (see Locale above).
 - **`DateTime`** (also available without `require "date"`; it is a `Date`
   subclass carrying a time of day). `DateTime.new`/`civil` (year through second),
@@ -2209,6 +2208,21 @@ Honest limitations of this surface:
   `to_time` (a Time at the fixed offset `+0000`, as MRI's), and comparison/sort
   all work over the same proleptic-Gregorian, UTC-only calendar. Fractional-second
   and `DateTime.now` sub-second values are not bit-for-bit faithful (f64 storage).
+- **`Marshal`** is a port of `marshal.c` (format 4.8): `dump(obj[, io][,
+  limit])` writes MRI's byte stream (the same `w_long` packing, symbol and
+  object link tables, flonum-vs-heap-Float linking, `E`/`encoding` ivars), and
+  `load`/`restore` read it back from a String or anything with `read`, with
+  the `proc` argument and `freeze:`. Covered: nil/true/false, Integers of any
+  size, Floats, Strings (binary, US-ASCII, UTF-8, named encodings), Symbols,
+  Arrays, Hashes (default value, `compare_by_identity`), Ranges, Sets, Structs
+  and `Data`, Regexps, Rational, Complex, `Date`, classes and modules, plain
+  objects with their instance variables, exceptions (`mesg`/`bt`), shared
+  references and cycles, and user `marshal_dump`/`marshal_load` and
+  `_dump`/`_load`. Remaining differences: **`Time`** and **`DateTime`** do not
+  dump (TypeError); a raised exception's dump omits MRI's `bt_locations`;
+  instance variables on a String, Array or Hash are not written; a
+  String/Array subclass (`C`) loads as its base class, and a singleton
+  extension (`e`) is a format error.
 - **`Array#pack` / `String#unpack` / `#unpack1`** are implemented for the common
   web/crypto directives — `C`/`c` (bytes), `a`/`A` (string, NUL/space pad), `N`/
   `n`/`V`/`v` (big/little-endian 16/32-bit ints), `H`/`h` (hex, high/low nibble

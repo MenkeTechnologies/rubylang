@@ -694,6 +694,57 @@ pub enum RObj {
     },
 }
 
+/// A heap value as `Marshal.dump` sees it ([`RubyHost::marshal_view`]).
+#[derive(Debug, Clone)]
+pub enum MarshalView {
+    /// A String's bytes and its encoding label (`None` is UTF-8).
+    Str {
+        bytes: Vec<u8>,
+        enc: Option<&'static str>,
+    },
+    Sym(String),
+    Big(num_bigint::BigInt),
+    Array(Vec<Value>),
+    Hash {
+        pairs: Vec<(Value, Value)>,
+        default: Value,
+        has_proc: bool,
+        by_identity: bool,
+    },
+    Set(Vec<Value>),
+    /// Any Range; an endless/beginless end is nil.
+    Range {
+        lo: Value,
+        hi: Value,
+        excl: bool,
+    },
+    Rational(num_rational::BigRational),
+    Complex(Value, Value),
+    /// The source and MRI's option bits (`i`=1, `x`=2, `m`=4).
+    Regexp {
+        source: String,
+        options: u8,
+    },
+    Class {
+        name: String,
+        module: bool,
+    },
+    Struct {
+        class: String,
+        members: Vec<String>,
+        values: Vec<Value>,
+    },
+    Object {
+        class: String,
+        exception: bool,
+        ivars: Vec<(String, Value)>,
+    },
+    /// A `Date`, by its Julian Day Number.
+    Date(i64),
+    /// A value Marshal has no representation for here, by class name.
+    Other(String),
+}
+
 /// Julian Day Number of the Unix epoch (1970-01-01), so `jd = days + this`.
 pub const UNIX_EPOCH_JDN: i64 = 2_440_588;
 
@@ -3900,6 +3951,89 @@ impl RubyHost {
             self.date_to_s(days),
             days + UNIX_EPOCH_JDN
         )
+    }
+    /// What `Marshal.dump` needs to know about a heap value: its shape and
+    /// parts, read without running any Ruby (the dumper calls back into Ruby
+    /// for `marshal_dump`/`_dump` itself).
+    pub fn marshal_view(&mut self, v: &Value) -> MarshalView {
+        let Some(o) = self.obj(v).cloned() else {
+            return MarshalView::Other(self.class_of(v));
+        };
+        let int_end = |n: i64, sentinel: i64| {
+            if n == sentinel {
+                Value::Undef
+            } else {
+                Value::Int(n)
+            }
+        };
+        match o {
+            RObj::Str(s) => MarshalView::Str {
+                bytes: s.bytes().to_vec(),
+                enc: s.encoding(),
+            },
+            RObj::Symbol(s) => MarshalView::Sym(s),
+            RObj::BigInt(b) => MarshalView::Big(b),
+            RObj::Array(items) => MarshalView::Array(items),
+            RObj::Hash {
+                map,
+                default,
+                default_proc,
+                by_identity,
+            } => MarshalView::Hash {
+                pairs: map
+                    .iter()
+                    .map(|(k, val)| (self.key_value(k), val.clone()))
+                    .collect(),
+                default,
+                has_proc: default_proc.is_some(),
+                by_identity,
+            },
+            RObj::Set(map) => MarshalView::Set(map.values().cloned().collect()),
+            RObj::Range { lo, hi, exclusive } => MarshalView::Range {
+                lo: int_end(lo, RANGE_BEGINLESS),
+                hi: int_end(hi, RANGE_ENDLESS),
+                excl: exclusive,
+            },
+            RObj::FloatRange { lo, hi, exclusive } => MarshalView::Range {
+                lo: Value::Float(lo),
+                hi: Value::Float(hi),
+                excl: exclusive,
+            },
+            RObj::StrRange { lo, hi, exclusive } => MarshalView::Range {
+                lo: self.new_string(lo),
+                hi: self.new_string(hi),
+                excl: exclusive,
+            },
+            RObj::ObjRange { lo, hi, exclusive } => MarshalView::Range {
+                lo,
+                hi,
+                excl: exclusive,
+            },
+            RObj::Date { days } => MarshalView::Date(days + UNIX_EPOCH_JDN),
+            RObj::Rational(r) => MarshalView::Rational(r),
+            RObj::Complex { re, im } => MarshalView::Complex(re, im),
+            RObj::Regexp { source, flags, .. } => MarshalView::Regexp {
+                source,
+                options: regex_option_bits(&flags),
+            },
+            RObj::ClassRef(name) => MarshalView::Class {
+                module: self.is_module_name(&name),
+                name,
+            },
+            RObj::Object { class, ivars } => match self.struct_def(&class) {
+                Some((members, _)) => MarshalView::Struct {
+                    values: members.iter().map(|m| self.ivar_of(v, m)).collect(),
+                    class,
+                    members,
+                },
+                None => MarshalView::Object {
+                    exception: self.is_a(v, "Exception"),
+                    class,
+                    ivars: ivars.into_iter().collect(),
+                },
+            },
+            _ => MarshalView::Other(self.class_of(v)),
+        }
     }
     /// Build a `DateTime` from seconds since the Unix epoch (UTC).
     pub fn new_datetime(&mut self, secs: f64) -> Value {
@@ -8230,6 +8364,7 @@ impl RubyHost {
                 | "TCPSocket"
                 | "SecureRandom"
                 | "Base64"
+                | "Marshal"
                 | "Digest"
                 | "Digest::MD5"
                 | "Digest::SHA1"

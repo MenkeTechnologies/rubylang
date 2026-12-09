@@ -8901,3 +8901,44 @@ t { Date._strptime("10 pm extra", "%I %p") }; t { Date._strptime("1710460800123"
 t { [Date.iso8601("20240315"), Date.iso8601("2024-075"), Date.iso8601("2024-W11-5"), Date.iso8601("2024075"), Date.iso8601("2024W115")] }
 t { Date.iso8601("x") }; t { Date.iso8601("2024-02-30") }
 t { Date._iso8601("2024-03-15T10:20:30.25Z") }; t { Date._iso8601("--0315") }; t { Date._iso8601("10:20") }; t { Date._iso8601("1020+0900") }
+#==#
+# ── Marshal.dump: marshal.c's 4.8 byte stream — w_long packing, flonum vs heap Float links, symbol/object link tables, encoding ivars ──
+S = Struct.new(:a, :b)
+class Pt; def initialize(x, y); @x = x; @y = y; end; end
+s = "str"
+[nil, true, false, 0, 1, -1, 122, 123, -123, -124, 255, 256, -256, 2**30 - 1, 2**30, -(2**30), -(2**30) - 1, 2**62, 2**64, -(2**70),
+ 1.5, -0.0, 0.0, 1e100, 1.0 / 3, 1e-5, 12345678.9, Float::INFINITY, -Float::INFINITY, Float::NAN, 100.0, 1e16, 5e-324,
+ "abc", "é", "abc".b, "é".b, "bad\xff", :sym, :"é", [:sym, :sym], [s, s], [1.5, 1.5], [1e100, 1e100], [-0.0, -0.0],
+ [1, [2, "x"]], {a: 1, "b" => [2]}, Hash.new(5).merge(k: 1), {1 => 2}.compare_by_identity, 1..2, (1...3), ("a".."c"), (1.0..2.5), (1..), (..5),
+ S.new(1, "x"), Pt.new(1, :p), [Pt.new(1, 2)].then { |a| a + a }, /ab+c/i, /é/m, Rational(1, 3), Complex(1, 2), String, Kernel, Comparable,
+ Object.new, "a" * 300, Array.new(130, 7), RuntimeError.new("boom")].each { |v| p Marshal.dump(v) }
+def t; p yield; rescue => e; p e; end
+t { Marshal.dump("x", 1) }; t { Marshal.dump([[1]], 1) }; t { Marshal.dump(proc {}) }; t { Marshal.dump(Hash.new {}) }
+t { Marshal.dump(STDOUT) }; begin; Marshal.dump(Class.new.new); rescue TypeError => e; p e.message[/\A[^#]*/]; end
+p Marshal::MAJOR_VERSION, Marshal::MINOR_VERSION
+#==#
+# ── Marshal.load: round trips keep shape, shared references and cycles; user hooks, freeze:, proc, IO sources, format errors ──
+require 'stringio'
+def t; p yield; rescue => e; p e; end
+rt = ->(v) { Marshal.load(Marshal.dump(v)) }
+[nil, 3, -2**40, 2**100, 1.5, -0.0, "é", "bin\xff".b, :s, [1, [2]], {a: {b: [:c]}}, Hash.new(:d).merge!(1 => 2), 1..2, ("a"..."c"), (1..),
+ Rational(-2, 6), Complex(1.5, 2), /x+/mi, String, Comparable, Set[3, 1]].each { |v| x = rt.(v); p [x, x.class, (x.encoding if x.is_a?(String))] }
+p rt.(Hash.new(:d)).default, rt.("bad\xff").valid_encoding?, rt.("x".b).encoding, rt.(Float::NAN).nan?
+a = [1]; a << a; b = rt.(a); p [b[0], b[1].equal?(b)]
+h = {k: "v"}; h[:self] = h; g = rt.(h); p g[:self].equal?(g)
+x = "shared"; y = rt.({a: x, b: x}); p y[:a].equal?(y[:b])
+class Node; attr_accessor :val, :nxt; def initialize(v, n = nil) = (@val, @nxt = v, n); end
+c = rt.(Node.new(1, Node.new(2, Node.new(3)))); p [c.class, c.val, c.nxt.val, c.nxt.nxt.val, c.nxt.nxt.nxt]
+K = Struct.new(:k, :v, keyword_init: true); p rt.(K.new(k: 1, v: [2]))
+D = Data.define(:w, :h); p rt.(D.new(w: 1, h: 2)), rt.(D.new(w: 1, h: 2)).frozen?
+class U; def initialize(v) = @v = v; def marshal_dump = [@v, 1]; def marshal_load(a) = @v = a; attr_reader :v; end
+class V; def initialize(v) = @v = v; def _dump(lv) = "#{@v}"; def self._load(s) = new(s.to_i * 2); attr_reader :v; end
+p Marshal.dump(U.new(5)), rt.(U.new(5)).v, rt.(V.new(7)).v
+e = rt.(ArgumentError.new("bad")); p [e.class, e.message, e.backtrace]
+p Marshal.load(Marshal.dump("abc"), freeze: true).frozen?
+p Marshal.load(Marshal.dump([[1], "a"]), freeze: true).then { |z| [z.frozen?, z[0].frozen?, z[1].frozen?] }
+seen = []; p Marshal.load(Marshal.dump([1, [:s, "t"], {a: 2}]), proc { |o| seen << o; o }); p seen
+p Marshal.load(Marshal.dump([1, "a"]), ->(o) { o.is_a?(Integer) ? o * 10 : o })
+io = StringIO.new; p Marshal.dump({x: 1}, io).equal?(io); io.rewind; p Marshal.load(io)
+t { Marshal.load("\x04\x08[\x07i\x06") }; t { Marshal.load("\x04\x08@\x06") }; t { Marshal.load("\x04\x08X") }; t { Marshal.load("") }
+t { Marshal.load("\x04\x09i\x06") }; t { Marshal.load("\x04\x08o:\x08Nope\x00") }; t { Marshal.load("\x04\x08S:\x06K\x06:\x06ki\x06") }

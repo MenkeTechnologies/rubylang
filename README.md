@@ -178,8 +178,8 @@ Implemented and checked against the reference `ruby`:
 - **String interpolation** — double-quoted `#{}` interpolation, plus the sigil
   shorthand (`"count: #@n"`, `"path: #$0"`, `"#@@registry"`) in strings,
   heredocs, `:"…"` symbols, regex literals and `%W[]` / `%I[]` arrays.
-- **Standard library** — `require`-able builtin libs including `json`, `set`,
-  `date`/`time`, `securerandom`, `digest`, `base64`, `ostruct`, `socket`
+- **Standard library** — `Marshal` (MRI's 4.8 byte format), and
+  `require`-able builtin libs including `json`, `set`, `date`/`time`, `securerandom`, `digest`, `base64`, `ostruct`, `socket`
   (`TCPServer`/`TCPSocket`), `sqlite3`, and `fiddle`, plus bundled pure-Ruby
   `uri`, `csv`, `optparse`, and `yaml` (common-surface subsets, loaded from the
   binary with no external files).

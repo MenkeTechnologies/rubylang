@@ -63,6 +63,20 @@ pub fn jd_to_civil(jd: i64, sg: f64) -> (i64, i64, i64) {
     (y as i64, m as i64, dom as i64)
 }
 
+/// `CM_PERIOD`: the largest multiple of the full calendar cycle (lcm of 7,
+/// 1461 and 146097 days) that fits 28 bits.
+const CM_PERIOD: i64 = 0xfff_ffff / 71_149_239 * 71_149_239;
+
+/// `decode_jd`: a JD as `(nth, rjd)`, the period count and the day within it.
+pub fn decode_jd(jd: i64) -> (i64, i64) {
+    (jd.div_euclid(CM_PERIOD), jd.rem_euclid(CM_PERIOD))
+}
+
+/// `encode_jd`: the inverse of [`decode_jd`].
+pub fn encode_jd(nth: i64, rjd: i64) -> i64 {
+    nth * CM_PERIOD + rjd
+}
+
 /// `c_valid_civil_p`: the JD of civil `(y, m, d)` if that date exists. A
 /// negative month counts from the end of the year, a negative day from the end
 /// of the month (`Date.new(2024, -1, -1)` is 2024-12-31).

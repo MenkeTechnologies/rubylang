@@ -23469,6 +23469,21 @@ fn date_add_months(days: i64, delta: i64) -> i64 {
     crate::host::days_from_civil(ny, nm, nd)
 }
 
+/// `Date#marshal_dump` of a whole day: `[nth, jd, df, sf, of, sg]` — the JD
+/// split into periods as `decode_jd` does, no fraction, no offset, the
+/// `Date::ITALY` start.
+pub(crate) fn date_marshal_parts(jd: i64) -> Vec<Value> {
+    let (nth, rjd) = crate::date_core::decode_jd(jd);
+    vec![
+        Value::Int(nth),
+        Value::Int(rjd),
+        Value::Int(0),
+        Value::Int(0),
+        Value::Int(0),
+        Value::Float(crate::date_core::ITALY),
+    ]
+}
+
 /// Today's Julian Day Number in the local zone (`Date.today`).
 fn today_jd() -> i64 {
     let secs = now_epoch_secs().floor() as i64;
@@ -23663,6 +23678,7 @@ fn dispatch_date(
             };
             fmt(&f)
         }
+        "marshal_dump" => Ok(new_arr(date_marshal_parts(jd))),
         "to_date" => Ok(recv.clone()),
         "to_datetime" => Ok(with_host(|h| h.new_datetime(days as f64 * 86_400.0))),
         // `Date#to_time`: local midnight of the same civil day.
@@ -29952,6 +29968,60 @@ fn dispatch_stdlib_module(cls: &str, name: &str, args: &[Value]) -> Option<Resul
                 _ => None,
             }
         }
+        // `Marshal` (`marshal.rs`): `dump(obj[, io][, limit])` answers the binary
+        // String, or writes it to `io` and answers `io`; `load`/`restore` read a
+        // String or anything with `read`, applying `proc` and `freeze:`.
+        "Marshal" => match name {
+            "MAJOR_VERSION" => Some(Ok(Value::Int(i64::from(crate::marshal::MAJOR_VERSION)))),
+            "MINOR_VERSION" => Some(Ok(Value::Int(i64::from(crate::marshal::MINOR_VERSION)))),
+            "dump" => Some((|| {
+                let Some(obj) = args.first() else {
+                    return Err(raise_exc(
+                        "ArgumentError",
+                        "wrong number of arguments (given 0, expected 1..3)",
+                    ));
+                };
+                let (io, limit) = match (args.get(1), args.get(2)) {
+                    (Some(Value::Int(n)), None) => (None, *n),
+                    (Some(io), lim) => (Some(io.clone()), lim.map(as_i).unwrap_or(-1)),
+                    (None, _) => (None, -1),
+                };
+                let bytes = crate::marshal::dump(obj, limit)?;
+                let s = with_host(|h| h.new_byte_string(bytes, "ASCII-8BIT"));
+                match io {
+                    Some(io) => {
+                        dispatch(&io, "write", &[s], None)?;
+                        Ok(io)
+                    }
+                    None => Ok(s),
+                }
+            })()),
+            "load" | "restore" => Some((|| {
+                let (pos, kw) = match args.split_last() {
+                    Some((last, rest)) if with_host(|h| h.is_kwargs(last)) => (rest, Some(last)),
+                    _ => (args, None),
+                };
+                let Some(src) = pos.first() else {
+                    return Err(raise_exc(
+                        "ArgumentError",
+                        "wrong number of arguments (given 0, expected 1..2)",
+                    ));
+                };
+                let bytes = match with_host(|h| h.str_bytes(src).map(<[u8]>::to_vec)) {
+                    Some(b) => b,
+                    None => {
+                        let data = dispatch(src, "read", &[], None)?;
+                        with_host(|h| h.str_bytes(&data).map(<[u8]>::to_vec)).unwrap_or_default()
+                    }
+                };
+                let proc = pos.get(1).filter(|p| !matches!(p, Value::Undef)).cloned();
+                let freeze = kw
+                    .and_then(|k| kw_opt(std::slice::from_ref(k), "freeze"))
+                    .is_some_and(|v| with_host(|h| h.truthy(&v)));
+                crate::marshal::load(&bytes, proc, freeze)
+            })()),
+            _ => None,
+        },
         "Base64" => match name {
             "encode64" => Some(Ok(new_str(base64_encode64(&str_arg(0))))),
             "strict_encode64" => Some(Ok(new_str(base64_encode_bytes(&str_arg(0), B64_STD, true)))),
