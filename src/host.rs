@@ -3345,10 +3345,11 @@ impl RubyHost {
                 let pat = self.inspect(&pat.clone());
                 format!("{}({pat})", if *inverted { "grep_v" } else { "grep" })
             }
-            // `each_with_index` shows no offset; `with_index` always shows one,
-            // even the default 0 — the two spellings are distinguishable here.
+            // Both spellings show their offset, even the default 0 (MRI 4.0
+            // builds a lazy `each_with_index` as `with_index(0)` under its own
+            // name); the name still tells them apart.
             LazyOp::WithIndex(n) => match n {
-                None => "each_with_index".to_string(),
+                None => "each_with_index(0)".to_string(),
                 Some(n) => format!("with_index({n})"),
             },
             LazyOp::WithObject(obj, spelled_each) => {

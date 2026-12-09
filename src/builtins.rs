@@ -10738,11 +10738,13 @@ fn dispatch_string_bytes(
     }
 }
 
-/// `rb_str_append_as_bytes`: every argument is checked first (a String, or an
-/// Integer whose low byte is taken), then their bytes are appended with no
+/// `rb_str_append_as_bytes`: the receiver must be modifiable, then every
+/// argument is checked (a String, or an Integer whose low byte is taken), then
+/// their bytes are appended with no
 /// encoding negotiation. The receiver keeps its encoding; a UTF-8 one is
 /// re-read, so it may become broken or be completed.
 fn append_as_bytes(recv: &Value, args: &[Value]) -> Result<Value, String> {
+    frozen_guard(recv, "append_as_bytes", &["append_as_bytes"])?;
     let mut add = Vec::new();
     for a in args {
         if let Value::Int(i) = a {
@@ -10760,7 +10762,6 @@ fn append_as_bytes(recv: &Value, args: &[Value]) -> Result<Value, String> {
             ));
         }
     }
-    frozen_guard(recv, "append_as_bytes", &["append_as_bytes"])?;
     with_host(|h| {
         let enc = h.string_encoding(recv);
         let mut bytes = h.string_bytes(recv);
