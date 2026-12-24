@@ -1,5 +1,5 @@
 //! `TCPServer` and `TCPSocket` over `std::net`. A socket is a descriptor-backed
-//! [`Stream`](crate::io::Stream), so everything `IO` reads and writes with works
+//! [`crate::io::Stream`], so everything `IO` reads and writes with works
 //! on it; this module adds what is specific to sockets.
 
 use crate::builtins::{errno_class, raise_exc, raise_exc_with, strerror_text, to_int};

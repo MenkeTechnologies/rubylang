@@ -5,7 +5,7 @@
 //! the same choice of which values are remembered for linking — so a dump is
 //! byte-identical to MRI's and either side can load the other's.
 //!
-//! Values are inspected through [`RubyHost::marshal_view`]; user hooks
+//! Values are inspected through `RubyHost::marshal_view`; user hooks
 //! (`marshal_dump`/`marshal_load`, `_dump`/`_load`) run through ordinary method
 //! dispatch.
 

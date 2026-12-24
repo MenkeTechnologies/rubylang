@@ -2,7 +2,7 @@
 //! and the asynchronous interrupts they and signals deliver.
 //!
 //! One Ruby thread runs at a time, under the GVL. Anything that waits does so
-//! through [`park_until`] (another Ruby thread will make it ready) or
+//! through `park_until` (another Ruby thread will make it ready) or
 //! [`wait_fd`] / [`interruptible`] (the kernel will), which release the GVL and
 //! notice interrupts. A pending interrupt is taken at the next method or block
 //! call, by [`poll_interrupts`].
