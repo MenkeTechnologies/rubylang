@@ -9550,3 +9550,6 @@ puts [1e6,1e7,1e8,1e9,1e10,1.5e7,1.5e8,1.5e9,12345678.0,123456780.0,1234567800.0
 class T1; def t(s, **o) = p(JSON.parse(s, o)) rescue puts($!.message); end; x = T1.new
 x.t('[' * 101 + ']' * 101, symbolize_names: true); x.t('[' * 101 + ']' * 101, max_nesting: 100); x.t('"\ud83d\u0041"'); x.t('"\u00zz"'); x.t('"\ud83d\ud83d"'); x.t('{"a":[1,{"b":1,"b":2}]}', allow_duplicate_key: false); x.t('[1.5]', decimal_class: Float); x.t('"\q\u12"'); x.t("[1.5,\n\"\xff\"]"); x.t('{"a" :1 , "b": 2 }'); x.t('[1 /* c */ , 2]'); x.t('/ x'); x.t('// abc'); x.t("  "); x.t("\f1"); x.t('[-]'); x.t('[1.5.5]'); x.t('[1a]'); x.t('[--1]')
 p JSON::Parser.new('{"a":1}', symbolize_names: true).parse, JSON::Parser, JSON::State, JSON.state, JSON.generator, JSON.create_id
+#==#
+require "prime"
+p Prime.each(10).to_a, Prime.lazy.first(2), Prime.first(3), Prime.lazy.select { |x| x % 4 == 1 }.first(3), Prime.each.first(2); class Up; class << self; include Enumerable; def each; i = 0; loop { yield i += 1 }; end; end; end; p Up.lazy.map { |x| x * 2 }.first(3), Up.first(2), Up.find { |x| x > 4 }
