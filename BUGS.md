@@ -6,8 +6,7 @@ reference `ruby` by the parity harness (`cargo run --bin parity`, replayed in CI
 by `tests/parity.rs`). This file tracks what is deliberately not done yet, so the
 gaps are honest rather than surprising. Unimplemented METHODS raise
 `undefined method` rather than answering a plausible value. The guarantee stops
-at methods and constants: an unmodelled library constant (`FileUtils`,
-`Socket`, `Benchmark`, …) raises `NameError: uninitialized constant`
+at methods and constants: an unmodelled library constant (`Socket`, …) raises `NameError: uninitialized constant`
 as MRI does without the require, even after `require` succeeds. A few flag-valued APIs answer a wrong number rather than
 refusing (`Regexp::EXTENDED`/`MULTILINE` read back as `1`; `~/re/` answers
 `-1`). Those are listed in their own sections below.
@@ -256,7 +255,8 @@ Three things about the fixes are worth stating, because each was wrong once:
   reason that test exists.
 
 The block-recursion ceiling is 2000 nested activations, the same number
-`run_method` applies to `def` bodies. Blocks do not push a `Frame` — they swap
+`run_method` applies to `def` bodies. Either raises sooner when the running
+stack is nearly used up. Blocks do not push a `Frame` — they swap
 `active_scope` — which is exactly why the frame-depth guard could not see them.
 Native exhaustion is between 8000 and 16000 on the interpreter's 1 GB worker
 thread (`src/main.rs`), measured, so the guard sits an order of magnitude clear
@@ -1389,9 +1389,9 @@ Honest limitations of this surface:
   - **`IO#sync` — fixed.** `sync` answered the IO itself; it is now the flag
     (`true` for `$stderr` and sockets, `false` otherwise until `sync=` sets
     it), and `fsync` answers 0.
-  - Fibers, `Thread`s and external `Enumerator#next` run on a 1 MiB native stack
-    (a debug build overflows it, aborting the process, at a few hundred nested
-    Ruby calls) while the frame-depth guard allows 2000 on the main thread.
+  - Recursion too deep for a fiber, `Thread` or external `Enumerator#next` —
+    fixed. The guard also checks the bytes left on the running stack, so these
+    raise `SystemStackError` like the main program instead of aborting.
 
 - **Equality runs the element's own `==` — fixed.** `Array#==`, `Hash#==`,
   `include?`, `index`/`rindex`, `count` and `delete` compare through a user
@@ -1794,11 +1794,11 @@ Honest limitations of this surface:
   per stage, tagged with the operation and its argument
   (`#<Enumerator::Lazy: #<Enumerator::Lazy: [1, 2]>:take(2)>`). A Range (possibly
   endless) and a generator stay the pipeline's source, so they are still pulled
-  on demand; anything else is materialized first. That materialization goes through `to_a`, not an
+  on demand, and so is a user `Enumerable`, whose `each` runs as the pipeline
+  asks for elements; anything else is materialized first. That materialization goes through `to_a`, not an
   "is it an Array" test — a Hash, a Set and an Enumerator are all enumerable but
   none of them IS an array, and reading them as one answered an EMPTY pipeline
-  (`{a: 1}.lazy.map { … }.to_a` was `[]`). A user `Enumerable` with an infinite
-  `each` therefore hangs where MRI stays lazy.
+  (`{a: 1}.lazy.map { … }.to_a` was `[]`).
 - **Lazy `uniq` is the one stateful stage.** Every other stage decides an
   element on its own, so its state is a counter at most; `uniq` has to remember
   the keys it has already emitted. That seen-set belongs to the PULL, not to the
@@ -1930,7 +1930,11 @@ Honest limitations of this surface:
   `find`/`detect`, `find_index`, `take_while`, `include?`/`member?`, and
   `any?`/`all?`/`none?`/`one?` — pull a generator or an endless Range ONE
   element at a time and run the block as each arrives, so they answer where MRI
-  answers instead of materializing first. A call that genuinely needs every
+  answers instead of materializing first. A user class's own `each` is walked
+  the same way, by these and by `map`/`select`/`reject`/`find_all`/`inject`/
+  `group_by`/`partition`/`count` with a block; `sum`, `sort_by`, `min_by`, `zip`,
+  `to_h` and `reduce(:sym)` still collect what it yields before working on it,
+  which only shows in the order of side effects. A call that genuinely needs every
   element (`sort`, `sum`, `to_a`, `map` with a block) still runs forever on an
   infinite source — exactly as MRI does.
   `size` follows MRI's size functions rather than counting: an endless
@@ -2324,19 +2328,11 @@ Honest limitations of this surface:
   line that called `ERB.new`), and erb 6's signature is enforced: a second
   positional argument (the old `safe_level, trim_mode, eoutvar`) is
   `ArgumentError: wrong number of arguments (given 3, expected 1)`.
-- **`StringIO` (dependency-free).** `require "stringio"` is a no-op; the class is
-  always available. `StringIO.new(initial = "")` is a String-backed IO: the
-  buffer and read cursor live in the object's `buf`/`pos` ivars. `#string`
-  returns the buffer and `#string=` replaces it; `#write`/`#<<`/`#print`/
-  `#puts`/`#printf`/`#putc` write AT THE CURSOR, overwriting what is there
-  (`StringIO.new("hello").write("J")` leaves `"Jello"`) or, in `"a"` mode,
-  at the end, with `#write` returning the byte count and `#<<` returning self;
-  `#read([len])`, `#gets`, `#readline` (EOFError at the end), `#each_line` and
-  `#each_char` read from the cursor; `#rewind`, `#pos`/`#pos=`, `#tell`/`#seek`,
-  `#eof?` track it; `#close`/`#closed?` record the closed state. Kernel output
-  (`puts`, `print`, `p`, `printf`, `putc`, `warn`) goes to whatever `$stdout` /
-  `$stderr` holds, so assigning a StringIO captures it, as in MRI. Used by Rack
-  for input and log sinks.
+- **`StringIO`** (`src/stringio.rs`). Always available, `require` or not. It
+  shares the String it is given and edits it in place, with MRI's modes,
+  `IOError`s for a closed or wrong-direction stream, and byte positions. Kernel
+  output (`puts`, `print`, `p`, `printf`, `putc`, `warn`) goes to whatever
+  `$stdout` / `$stderr` holds, so assigning a StringIO captures it, as in MRI.
 - **`rand`.** Backed by a port of MRI's MT19937 (`src/random.rs`, from
   `random.c` + `missing/mt19937.c`): the Integer-seed initialisation, the
   masked rejection loop for bounded integers (word-at-a-time below the Fixnum
@@ -2346,8 +2342,7 @@ Honest limitations of this surface:
   `random:` — answers exactly what `ruby` answers. Unseeded generators start
   from a fresh 128-bit seed, as MRI's do. Not covered: a Range with Bignum or
   non-numeric endpoints and a `random:` object that is not a
-  `Random` (MRI calls its `rand`; this uses the default stream). `SecureRandom`
-  still draws from a separate SplitMix64.
+  `Random` (MRI calls its `rand`; this uses the default stream).
 - **Method surface.** The Enumerable/String/Hash/Range surface is broad but not
   exhaustive; an unimplemented method raises a `NoMethodError` whose message uses
   the Ruby-4.0 form — `undefined method '<name>' for an instance of <Class>` for
@@ -2459,14 +2454,13 @@ stable sort would agree with neither libc for `n >= 8`.
 
 ## Stdlib modules (SecureRandom / Digest / Base64 / OpenStruct)
 
-Dependency-free, verified against the reference `ruby`.
+Verified against the reference `ruby`.
 
-- **`Digest::MD5`/`Digest::SHA1`/`Digest::SHA256`** — hand-written MD5 (RFC 1321),
-  SHA-1 and SHA-256 (FIPS 180-4), no crate. `hexdigest`, `digest` (raw bytes),
+- **`Digest::MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512`/`SHA2`** — MD5 (RFC 1321) and
+  SHA-1 are hand-written, the SHA-2 family is the `sha2` crate. `hexdigest`, `digest` (raw bytes),
   and `base64digest` are supported and match MRI byte-for-byte on ASCII/UTF-8
   input (`Digest::SHA256.hexdigest("abc")` → the reference vector). `Digest`
-  resolves the `::MD5`/`::SHA1`/`::SHA256` sub-module refs; `Digest.hexencode`
-  hex-encodes a string.
+  resolves the sub-module refs; `Digest.hexencode` hex-encodes a string.
 - **`Base64`** — `encode64` (60-char line wrap + trailing `\n`, matching
   `[str].pack("m")`), `strict_encode64`, `urlsafe_encode64` (padding defaults to
   true; `padding: false` drops the `=`), `decode64`/`strict_decode64`/
@@ -2475,10 +2469,7 @@ Dependency-free, verified against the reference `ruby`.
 - **`SecureRandom`** — `hex`, `base64`, `urlsafe_base64`, `uuid` (v4, correct
   version/variant nibbles), `alphanumeric`, `bytes`, and `random_number`
   (`Integer` → `[0, n)` Integer, `Float` → `[0, n)` Float, no-arg → `[0, 1)`
-  Float). **Not cryptographically secure**: it draws from the same thread-local
-  SplitMix64 that backs `Kernel#rand`, so outputs are the right shape, length,
-  and format but not CSPRNG-grade (there is no OS entropy source wired in). This
-  is a deliberate dependency-free tradeoff, not a silent one.
+  Float), all drawn from the system's `/dev/urandom`.
 - **`OpenStruct`** — dynamic attributes stored as the object's ivars.
   `OpenStruct.new(a: 1)`, reader `os.a`, writer `os.a = 2` (creates the field),
   unknown reader → `nil`, `os[:a]`/`os[:a] = v`, `to_h`, `each_pair`/`each`,
@@ -2741,7 +2732,7 @@ Not modeled / boundaries:
   the runtime provides natively or ignores (`set`, `json`, `date`, `time`,
   `securerandom`, and a fixed list of common stdlib names) returns `true`
   without a file search, so those names never map to a `.rb` on disk.
-- **Bundled pure-Ruby stdlib (`uri`, `csv`, `optparse`, `yaml`).** These are real
+- **Bundled pure-Ruby stdlib.** These are real
   pure-Ruby libraries embedded in the binary (`embedded_stdlib`, via
   `include_str!`), compiled and run on the host the first time they are required
   — so `require "uri"` actually defines `URI` (etc.) with no external file, and
@@ -2749,19 +2740,18 @@ Not modeled / boundaries:
   host state, not through `$LOADED_FEATURES` (a repeat `require` still returns
   `false`): a bundled library has no path on disk, and the prelude requires one
   of them (`rubygems/version`) before user code runs, so a synthetic entry there
-  would show a script a feature it never required. Coverage is the common surface, not
-  the full API: `URI` parse/join/`encode_www_form` (HTTP/HTTPS/FTP + Generic, no
-  scheme registry); `CSV` parse/generate with RFC-4180 quoting (no converters or
-  `:headers` Row objects); `OptionParser` short/long/`--[no-]`/valued flags with
-  Integer/Float coercion, `parse!`/`parse`/`to_s` (no required-arg enforcement or
-  completion); `YAML` block-style emit/parse for Hash/Array/String/Symbol/
+  would show a script a feature it never required. `stdlib/ruby` holds the
+  reference's own sources (`csv`, `optparse`, `logger`, `fileutils`, `tempfile`,
+  `forwardable`, `singleton`, `matrix`, `prime`, …), their comments removed, so
+  those have the full API. The one other change is that `logger` opens the null
+  device where the original opens its own source file to learn a path's flags.
+  The hand-written ones cover the common surface, not the full API: `URI` parse/join/`encode_www_form` (HTTP/HTTPS/FTP + Generic, no
+  scheme registry); `YAML` block-style emit/parse for Hash/Array/String/Symbol/
   Integer/Float/bool/nil plus inline flow collections on load, `dump` output
   round-trips through `load` (no anchors/tags/multi-doc/block scalars/custom
   objects). `module_function` (both the bare-directive and
   `module_function :m` forms) and `to_yaml` on builtin receivers both work.
-  Not yet: `FileUtils` and similar libraries with no model at all — their
-  constant raises `NameError: uninitialized constant FileUtils` even after the
-  `require`.
+  Not yet: `net/http` and `open-uri`, whose `require` is a `LoadError`.
 - **`__dir__`** returns the directory of the file currently running (from the
   same file-dir stack), a String. MRI computes `File.dirname(File.realpath(
   __FILE__))`, so under `-e`/stdin — where `__FILE__` is the literal `"-e"` /

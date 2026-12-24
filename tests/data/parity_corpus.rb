@@ -9258,3 +9258,253 @@ require 'open3'
 p Open3.capture3("cat; echo e >&2; exit 3", stdin_data: "hi").then { |o, e, s| [o, e, s.exitstatus] }; p Open3.capture2e("echo a; echo b >&2")[0]; p Open3.pipeline_r("printf 'b\na\n'", "sort") { |o, _| o.read }; begin; Open3.capture2("nonexistent_zz"); rescue Errno::ENOENT => e; p e.message; end
 #==#
 g = Enumerator.new { |y| puts "a"; y << 1; puts "b"; y << 2; :r }; g.map { |x| puts "m#{x}" }; g.with_index.map { |x, i| puts "m#{x}#{i}" }; p g.with_index(1) { |x, i| puts "w#{i}" }; g.select { |x| puts "s#{x}" }; module Process; def self.zz = euid; end; p Process.zz == Process.euid, "#{$$}" == Process.pid.to_s
+#==#
+class I; include Enumerable; def each; i=0; begin; loop { yield i; i+=1 }; ensure; puts "ens"; end; puts "after"; end; end
+i = I.new
+p i.first(3), i.first, i.take(2), i.each_with_index.first(1), i.find{_1>4}, i.take_while{_1<3}, i.include?(5), i.each_slice(2).first(2), i.any?{_1>3}, i.find_index(3), i.each_entry.first(2), i.all?{_1<3}, i.none?{_1>3}, i.each_cons(2).first(1), i.first(0), i.each_with_index{|x,j| break x if j>3}, i.one?{_1>1}
+p i.lazy.map{_1*2}.first(2), i.lazy.select(&:even?).first(2)
+class J; include Enumerable; def initialize(*a) = @a=a; def each(&b); return to_enum(:each) unless b; @a.each { |x| puts "y#{x}"; b.call(x) }; self; end; end
+j = J.new(3,1,2)
+p j.map { |x| puts "m#{x}"; x*2 }, j.select(&:odd?), j.reject(&:odd?), j.inject { |a,b| a+b }, j.inject(10) { |a,b| a+b }, j.reduce(:+), j.sum, j.group_by(&:odd?), j.partition { _1>1 }, j.count { _1 > 1 }, j.sort, j.min, j.to_a, j.each_with_index.to_a, j.each_with_index.map { |x,i| x*i }, j.map.with_index(1) { |x,i| [x,i] }, j.each_with_object([]) { |x,m| m << x }, j.zip([4, 5, 6]), j.each_slice(2).to_a, j.each_slice(2) { p _1 }.class, j.min_by { -_1 }, j.to_set, j.include?(9), j.tally, j.reverse_each.to_a, j.each_entry.to_a, j.entries, j.first(2), j.lazy.map { _1 + 1 }.to_a
+puts [j.each_with_index, j.map, j.each_slice(2)].inspect.gsub(/0x\h+/, "X")
+p j.select.with_index { |x,i| i > 0 }
+def f(j) = j.each { |x| return x }
+p f(j), j.map { |x| break x * 100 }, j.find { |x| break :b }
+def g(j) = j.map { |x| [1,2].each { |y| return [x,y] } }
+p g(j)
+class K; include Enumerable; def each; yield 1,2; yield 3; yield; yield [4,5]; end; end
+k = K.new
+p k.to_a, k.map { |a| a }, k.map { |a,b| [a,b] }, k.map { |*a| a }, k.select { |a| a }, k.first(4), k.each_with_index.to_a, k.find { |a,b| b }, k.each_slice(2).to_a, k.count { |a, b| b }, k.group_by { |a| a }, k.partition { |a, b| b }, k.each_with_object([]) { |x, m| m << x }, k.inject { |a, b| [a, b] }, k.each_entry.to_a, k.include?([1,2])
+def y1; loop { yield 1 }; :after; end
+p y1 { break 5 }
+def y2; [1,2].each { |x| yield x }; puts "no"; end
+p y2 { |x| break x }
+def y3; while true; begin; yield 3; rescue; end; end; end
+p y3 { |x| break x }
+def y4(&b); [7].each { |q| b.call(q) }; puts "no"; end
+p y4 { |x| break x + 1 }
+def y5(&b); [7].each { |q| [q].each(&b) }; puts "no"; end
+p y5 { |x| break x + 1 }
+class S1; def m; [1].each { yield 4 }; puts "no"; end; end; class S2 < S1; def m; r = super { |x| break x * 2 }; puts "r#{r}"; r; end; end
+p S2.new.m
+e = Enumerator.new { |y| loop { y << 1 }; puts "no" }
+p e.first(2), e.take(1), e.lazy.map { _1 + 1 }.first(1)
+p [1,2,3].each_with_index.map { |x, i| break i if x == 2; x }
+p({a: 1}.each { |k, v| break v })
+#==#
+def m1(*) = 1
+a = "s"
+p defined?(a.upcase), defined?(a.zork), defined?(a.upcase.zork), defined?(a.zork.upcase), defined?(zork.foo), defined?(Zork.foo), defined?(String.new), defined?(String.zork), defined?(m1(1)), defined?(m2(1)), defined?(m1(zz)), defined?(1 + 2), defined?(1 && 2), defined?(!a), defined?(-a), defined?(a[0]), defined?(nil.foo), defined?(self.m1), defined?(self.m9), defined?(a.puts), defined?(a.length + 1), defined?(a + zz), defined?(@z.foo), defined?(a == 1), defined?(a != 1), defined?(a =~ /x/), defined?([1, zz]), defined?([1]), defined?(a&.upcase), defined?(m1 { 1 }), defined?(a.each_char { }), defined?(puts "x"), defined?(raise("x").foo), defined?(a || b), defined?({a: 1}), defined?("#{a}"), defined?(a..b)
+class P; def pub = defined?(other(1)); def go(o) = [defined?(o.prot), defined?(o.priv), defined?(self.priv), defined?(priv)]; protected def prot = 1; private def priv = 2; end
+p P.new.go(P.new), defined?(P.new.prot), defined?(P.new.priv), P.new.pub
+class Q; def respond_to_missing?(n, p) = n == :dyn; end; p defined?(Q.new.dyn), defined?(Q.new.dyn2)
+#==#
+require "stringio"
+def t(n) = puts("#{n} #{yield.inspect}") rescue puts("#{n} #{$!.class}: #{$!.message}")
+t(1) { s = +"abc"; io = StringIO.new(s); io.write("XY"); [s, io.string.equal?(s), io.pos] }
+t(2) { io = StringIO.new("frozen".freeze); io.write("x") }
+t(3) { io = StringIO.new("a\nb\n\nc\nd"); [io.gets, io.lineno, io.gets(chomp: true), io.gets(""), io.read, io.gets, io.eof?] }
+t(4) { io = StringIO.new("héllo wörld"); [io.getc, io.getc, io.getbyte, io.read(2), io.read(2).encoding, io.gets("w"), io.gets(nil, 2), io.readchar] }
+t(5) { StringIO.new("").readline }
+t(6) { io = StringIO.new("hello"); io.seek(-2, IO::SEEK_END); a = io.read; io.rewind; io.seek(1); io.seek(1, IO::SEEK_CUR); [a, io.read, io.read(3), io.read] }
+t(7) { io = StringIO.new; io.puts 1, [2, [3]], nil; io.print "a", 1; io << 2 << :x; io.printf("%03d", 7); io.putc 65; io.putc "BC"; io.string }
+t(8) { io = StringIO.new("ab"); io.getc; io.ungetc("Z"); io.ungetc("QQ"); [io.read, io.string] }
+t(9) { io = StringIO.new("abc", "r"); io.write("x") }
+t(10) { io = StringIO.new(+"abc", "w"); io.write("x"); [io.string, (io.read rescue $!.message)] }
+t(11) { io = StringIO.new(+"abc", "a+"); io.write("x"); [io.string, io.read, io.pos] }
+t(12) { io = StringIO.new("x"); io.close; [io.closed?, (io.read rescue [$!.class, $!.message]), (io.write("a") rescue $!.message)] }
+t(13) { StringIO.new("b\na\nc\n").map(&:chomp).sort }
+t(14) { StringIO.new("b\na\nc\n").each_line.with_index.map { |l, i| [i, l.chomp] } }
+t(15) { StringIO.new("a,b,c").each_line(",", chomp: true).to_a }
+t(16) { StringIO.new("abc").each_char.to_a + StringIO.new("ab").each_byte.to_a }
+t(17) { io = StringIO.new("abcdef"); io.pos = 2; io.truncate(4); [io.read, io.size, io.length, io.tty?, io.sync, io.fsync, io.fileno] }
+t(18) { StringIO.open("q") { |i| i.read } }
+t(19) { io = StringIO.new("abc"); b = +""; io.read(2, b); [b, io.pread(2, 1), io.readpartial(10), (io.readpartial(1) rescue $!.class)] }
+t(20) { io = StringIO.new; io.pos = 3; io.write "a"; io.string }
+t(21) { class MyIO < StringIO; def initialize(x) = super(x.upcase); def shout = read + "!"; end; m = MyIO.new("hey"); [m.shout, m.class, m.is_a?(IO), m.is_a?(StringIO)] }
+t(22) { io = StringIO.new("a\r\nb\r\n"); io.each_line(chomp: true).to_a }
+t(23) { old = $stdout; $stdout = StringIO.new; puts "cap"; print 1; r = $stdout.string; $stdout = old; r }
+t(24) { io = StringIO.new("a b"); io.ungetbyte(65); [io.string, io.external_encoding, io.internal_encoding] }
+t(25) { StringIO.new(5) }
+t(26) { io = StringIO.new("l1\nl2\n"); io.readlines + [io.lineno] }
+t(27) { StringIO.new("xyz").read(-1) }
+t(28) { StringIO.ancestors.include?(Enumerable) }
+t(29) { io = StringIO.new("x"); io.close_write; [io.closed?, io.closed_write?, io.read] }
+t(30) { $stdin = StringIO.new("in1\nin2\n"); r = [gets, $stdin.read]; $stdin = STDIN; r }
+#==#
+def d(n) = n == 0 ? 0 : 1 + d(n - 1)
+def e(n) = [n].each { |x| [x].map { |y| begin; e(y + 1); ensure; 1; end } }
+def try; yield; rescue SystemStackError => x; x.class; end
+p Fiber.new { d(700) }.resume, Fiber.new { try { d(100000) } }.resume, Thread.new { try { d(100000) } }.value
+p Fiber.new { try { e(0) } }.resume, Thread.new { try { e(0) } }.value, try { e(0) }
+p Array.new(3000) { |i| Fiber.new { Fiber.yield i; 1 } }.sum { |f| f.resume }
+#==#
+def t(n) = puts("#{n} #{yield.inspect}") rescue puts("#{n} #{$!.class}: #{$!.message}")
+class E1 < RuntimeError; def initialize(*a) = (super(); @args=a); attr_reader :args; end
+def ex(*exc) = yield(*exc)
+t(1) { ex(1, 2) { |*e| e } }
+t(2) { begin; raise(*[E1, "zz"]); rescue E1 => z; z.args; end }
+t(3) { a=[E1,"zz"]; begin; raise(*a); rescue E1 => z; z.args; end }
+t(4) { pr = proc { |*e| raise(*e) }; begin; pr.call(E1, "zz"); rescue E1 => z; z.args; end }
+class C
+  def parse(&b)
+    return to_enum(__method__) unless block_given?
+    begin
+      go(&b)
+    ensure
+      @x = 1
+    end
+  end
+  def go(&b) = [1,2].each { |r| emit(r, &b) }
+  def emit(r) = yield(r)
+  def en = @en ||= parse
+  def each; return to_enum(__method__) unless block_given?; begin; while true; yield(en.next); end; rescue StopIteration; end; end
+  include Enumerable
+end
+t(5) { C.new.parse.next }
+t(6) { e = C.new.parse; [e.next, e.next, (e.next rescue $!.class)] }
+t(7) { C.new.to_a }
+t(8) { C.new.map { _1 * 2 } }
+#==#
+class V1; private def a = 1; private; def b = 2; def go = [a, b]; end
+class V1; public :a; public :b; end
+p V1.new.a, V1.new.b
+class V2; def x = 1; private :x; end
+class V2; public :x; end
+p V2.new.x
+class V3; class In; private def z(q) = q; end; public def w = 1; end
+class V3; class In; public :z; end; end
+p V3::In.new.z(3)
+#==#
+class PE < RuntimeError
+  R = "pe"
+  def initialize(*args, additional: nil) = (@additional=additional; @arg0, = args; @args = args; @x = nil)
+  attr_reader :args
+  def set(o, eq) ; if eq; @args[0] = o; else; @args.unshift(o); end;  self; end
+  def message = R + ": " + args.join(" ")
+  alias to_s message
+end
+class PF < PE; end
+def a(arg)
+  begin
+    begin; raise PF, "opt"; rescue ArgumentError; end
+  rescue PE
+    raise $!.set(arg, true)
+  else
+    1
+  end
+end
+def b(arg) = catch(:t) { while true; begin; raise PF, "opt"; rescue PE; raise $!.set(arg, true); else; 1; end; end }
+def c(arg); exc = PF; begin; raise exc, "opt"; rescue PE; throw :zz if false; raise $!.set(arg, true); end; end
+%i[a b c].each { |m| begin; send(m, "--opt"); rescue => e; p e.message; end; send(m, "--opt") rescue p $!.message }
+def d(x) = raise(x.set("-q", false), cause: nil)
+d(PF.new(1)) rescue p $!.message
+def e(&b) = b.call(PF, "z")
+begin; e(&method(:raise)); rescue PE; p $!.set("-n", false).message; end
+#==#
+class OP
+  def go
+    begin
+      raise IO2, "x"
+    rescue PE
+      p :got
+    end
+  end
+  def m2
+    while true
+      begin; raise IO2, "x"; rescue PE; p :got2; break; else; p 1; end
+    end
+  end
+  class PE < RuntimeError; end
+  class IO2 < PE; end
+end
+OP.new.go; OP.new.m2
+#==#
+def t(l = nil); r = yield; puts "#{l} #{r.inspect}"; rescue Exception => e; puts "#{l} #{e.class}: #{e.message[0, 160]}"; end
+require 'optparse'
+def mk(o) = OptionParser.new { |op| op.banner = "Usage: x [options]"; op.separator ""; op.separator "Specific:"; op.on("-v", "--[no-]verbose", "Run verbosely") { |v| o[:v] = v }; op.on("-n", "--num N", Integer, "A number") { |v| o[:n] = v }; op.on("-l", "--list A,B", Array, "List") { |v| o[:l] = v }; op.on("--type TYPE", [:text, :binary], "Type (text, binary)") { |v| o[:t] = v }; op.on("-o", "--opt [X]", "Optional") { |v| o[:o] = v }; op.on("-r", "--require LIB", String, "Req", "more text") { |v| (o[:r] ||= []) << v } }
+t(1) { o = {}; r = mk(o).parse(%w[-v -n 3 a --list x,y --type text b -o -rfoo --require=bar]); [o, r] }; t(2) { puts mk({}).help }; t(3) { mk({}).parse(%w[--bogus]) }; t(4) { mk({}).parse(%w[-n x]) }; t(5) { mk({}).parse(%w[-n]) }
+t(6) { mk({}).parse(%w[--type zip]) }; t(7) { o = {}; mk(o).parse(%w[--no-verbose --ty bin]); o }; t(8) { h = {}; OptionParser.new { |op| op.on("-a"); op.on("-b", "--bee VAL"); op.on("--cee-dee=X", Float) }.parse!(%w[-a -b 1 --cee-dee 2.5 rest], into: h); h }
+t(9) { a = %w[x -v y -- -n]; o = {}; mk(o).parse!(a); a }; t(10) { a = %w[x -v y]; mk({}).order!(a); a }; t(11) { op = OptionParser.new; op.version = "1.2"; op.program_name = "pp"; op.ver }; t(12) { o = {}; mk(o).parse(%w[-vn5]); o }
+t(13) { mk({}).to_a.size }; t(14) { OptionParser.new("Usage: z") { |op| op.on_tail("-h", "--help", "Help") { puts op; }; op.on("--x=MANDATORY", /\A\d+\z/, "re") }.parse(%w[-h]) }; t(15) { OptionParser.new { |op| op.on("--x X", /\A\d+\z/) }.parse(%w[--x a]) }; t(16) { mk({}).parse(%w[--verb --v]) }; t(17) { ARGV.replace(%w[-q 1]); ARGV.getopts("q:", "long") }
+#==#
+def t(l = nil); r = yield; puts "#{l} #{r.inspect}"; rescue Exception => e; puts "#{l} #{e.class}: #{e.message[0, 160]}"; end
+require 'csv'
+t(1) { CSV.parse("a,b\n1,\"x, y\"\n") }; t(2) { CSV.parse("a,b\n1,2\n3,4\n", headers: true).map(&:to_h) }; t(3) { CSV.parse("a,b\n1,2.5\n", headers: true, converters: :numeric).first["b"] }; t(4) { CSV.parse("A b,C\n1,2\n", headers: true, header_converters: :symbol).first.to_h }
+t(5) { tb = CSV.parse("a,b\n1,2\n3,4\n", headers: true); [tb.class, tb["a"], tb[0].class, tb.headers, tb.to_s, tb.size] }; t(6) { CSV.generate { |c| c << [1, nil, "x,y", "q\"r", "", " s"]; c << %w[a b] } }; t(7) { [1, "a b", nil].to_csv }; t(8) { "1;2".parse_csv(col_sep: ";") }
+t(9) { CSV.parse("a,\"b\n") }; t(10) { CSV.parse_line("x,y,z") }; t(11) { CSV.generate(headers: %w[x y], write_headers: true) { |c| c << {"x" => 1, "y" => 2} } }; t(12) { r = CSV::Row.new(%w[a b], [1, 2]); [r["a"], r.fields, r.headers, r.to_s, r.to_h, r.inspect] }
+t(13) { CSV.parse("a\tb", col_sep: "\t") }; t(14) { CSV.parse("a,b\n\n1,2\n") }; t(15) { CSV.parse("a,b\n\n1,2\n", skip_blanks: true) }; t(16) { CSV.new("a,b\n1,2").each.to_a }; t(17) { CSV.new("a,b\nc,d").shift }; t(18) { CSV.parse("a,b\n1,2", headers: true).by_col[1] }; t(19) { CSV.parse("a\"b,c") }; t(20) { CSV.generate_line(["a", 1], force_quotes: true) }
+t(21) { CSV.parse("d\n2020-01-02", headers: true, converters: :date).first["d"].class }; t(22) { t = CSV.parse("a,b\n1,2", headers: true); t.each { |r| r["c"] = 9 }; t.to_csv }; t(23) { CSV.parse("a,b\r\n1,2\r\n") }
+#==#
+class PE < RuntimeError
+  R = "pe"
+  def initialize(*args) = (@args = args; @x = nil)
+  attr_reader :args
+  def set(o, eq) ; eq ? @args[0] = o : @args.unshift(o); self; end
+  def to_s = R + ": " + args.join(" ")
+  alias message to_s
+  def inspect = "#<#{self.class}: #{args.join(' ')}>"
+end
+begin; begin; raise PE, "a"; rescue PE; raise $!.set("-b", true); end; rescue => e; p e.message, e, e.args; end
+begin; begin; raise PE, "a"; rescue PE; raise $!.set("-b", false); end; rescue => e; p e.message, e.to_s; end
+e = PE.new("z"); e.set("q", true); p e.message
+begin; raise e; rescue => f; f.set("w", false); p f.message; end
+module MF
+  def self.pmf(name); module_function name; private_class_method name; end
+  def fl(x) = [x].flatten
+  pmf :fl
+  def go(x) = fl(x)
+  module_function :go
+  def q1; q2; end
+  def q2 = 2
+  module_function :q1, :q2
+end
+p MF.go(1), (MF.fl(1) rescue $!.message), MF.q1
+class Dir; def self.yy = pwd == Dir.pwd; end
+p Dir.yy
+class File; def self.ee(p) = exist?(p); end; p File.ee("/")
+class Time; def self.nn = at(0).utc; end; p Time.nn
+class String; def self.mk = new("a"); def zz = upcase + size.to_s; end; p String.mk, "ab".zz
+class Integer; def self.sq(x) = sqrt(x); end; p Integer.sq(16)
+module Math; def self.h2(a) = hypot(a, a).round(2); end; p Math.h2(3)
+module Process; def self.me = pid == $$; end; p Process.me
+#==#
+def m1(*a) = yield(*a); class A; def initialize(*a) = @a = a; attr_reader :a; end; class B < A; def initialize(*a) = super(*a); end; p m1(1, 2) { |*e| e }, m1(*[[1, 2]]) { |a, b| [a, b] }, B.new(1, 2).a, B.new([1]).a
+#==#
+class E1 < StandardError; end; module Any; def self.===(e) = e.message == "hit"; end; begin; raise E1, "hit"; rescue Any; p :any; end; begin; begin; raise E1, "no"; rescue Any; p 1; end; rescue E1; p :outer; end; begin; begin; raise E1, "x"; rescue "str"; end; rescue TypeError => e; p e.message; end; module N; class IOError < StandardError; end; def self.go; raise IOError, "n"; rescue IOError => e; p e.class; end; end; N.go; begin; N.go; raise ::IOError, "t"; rescue N::IOError; p 1; rescue ::IOError => e; p e.class; end
+#==#
+require 'digest'
+p Digest::MD5.hexdigest("a"), Digest::SHA1.hexdigest("a"), Digest::SHA256.hexdigest("a"), Digest::SHA384.hexdigest("a"), Digest::SHA512.base64digest("a"), Digest::SHA2.new(512).update("a").hexdigest[0, 12]; d = Digest::SHA256.new; d << "a" << "b"; p d.hexdigest == Digest::SHA256.hexdigest("ab"), d.digest.bytesize, d.reset.hexdigest[0, 8]
+#==#
+require 'logger'
+require 'stringio'
+io = StringIO.new; l = Logger.new(io, progname: "app"); l.info("a"); l.debug { "blk" }; l.level = :warn; l.info("no"); l.error(RuntimeError.new("boom")); l.formatter = proc { |s, _, pn, m| "#{s}|#{pn}|#{m}\n" }; l.warn("w"); puts io.string.gsub(/\[\d{4}-[^\]]*\]/, "[T]"), l.info?, l.level
+#==#
+require 'prime'
+require 'matrix'
+require 'tsort'
+require 'shellwords'
+require 'abbrev'
+p Prime.first(5), 12.prime_division, 7.prime?, Prime.each(20).to_a; m = Matrix[[1, 2], [3, 4]]; p m.determinant, m * m, m.transpose, Vector[3, 4].norm, m.inverse; class H2 < Hash; include TSort; alias tsort_each_node each_key; def tsort_each_child(n, &b) = fetch(n).each(&b); end; h = H2.new; h.merge!({1 => [2, 3], 2 => [3], 3 => []}); p h.tsort; h[3] = [1]; begin; h.tsort; rescue TSort::Cyclic => e; p e.class; end; p Shellwords.split("a 'b c' d\\ e"), "it's".shellescape, %w[a b\ c].shelljoin, %w[car cat].abbrev
+#==#
+require 'fileutils'
+require 'tmpdir'
+require 'pstore'
+require 'tempfile'
+require 'find'
+Dir.mktmpdir { |d| Dir.chdir(d) { FileUtils.mkdir_p("a/b"); FileUtils.touch("a/b/f"); FileUtils.cp("a/b/f", "g"); FileUtils.mv("g", "h"); FileUtils.cp_r("a", "c"); p Find.find(".").sort; FileUtils.rm_rf("a"); p Dir.children(".").sort, FileUtils.compare_file("h", "c/b/f"); s = PStore.new("st"); s.transaction { s[:k] = [1, {a: 2}] }; p s.transaction(true) { s[:k] }; s.transaction { s[:k] = 0; s.abort }; p s.transaction(true) { s.fetch(:k) } } }; t = Tempfile.new(["x", ".txt"]); t.write("hi"); t.close; p File.read(t.path), File.extname(t.path); t.unlink; p t.path
+#==#
+require 'singleton'
+require 'forwardable'
+require 'observer'
+require 'weakref'
+class S; include Singleton; attr_accessor :v; end; S.instance.v = 1; p S.instance.v; begin; S.new; rescue NoMethodError => e; p e.message; end; class Q; extend Forwardable; def_delegators :@a, :push, :size, :first; def_delegator :@a, :shift, :deq; def initialize = @a = []; end; q = Q.new; q.push 1; q.push 2; p q.deq, q.size, q.first; class T; include Observable; def tick(x) = (changed; notify_observers(x)); end; class W; def update(x) = p([:got, x]); end; t = T.new; t.add_observer(W.new); t.tick(3); p t.count_observers, WeakRef.new("abc").upcase
+#==#
+%w[json zlib timeout socket].each { |l| require l }
+[Math::DomainError, Timeout::Error, JSON::ParserError, JSON::NestingError, JSON::GeneratorError, Zlib::DataError, Zlib::GzipFile::Error, Regexp::TimeoutError, IO::TimeoutError, Encoding::CompatibilityError, SocketError, KeyError].each { |c| p [c, c.superclass, c.ancestors.include?(StandardError)] }
+begin; JSON.parse("{"); rescue JSON::ParserError => e; p e.class; end
+module Outer; def self.go; Math.sqrt(-1); rescue Math::DomainError => e; p e.message; end; end; Outer.go
+begin; raise "x"; rescue FooBarError; p 1; end rescue p $!.class, $!.message
+p defined?(FooBarError), defined?(RuntimeError), defined?(Math::DomainError), defined?(Math::NopeError)
+class MyE < JSON::JSONError; end; begin; raise MyE, "m"; rescue JSON::JSONError => e; p e.message; end
+FooBarError rescue p $!.message

@@ -658,7 +658,7 @@ impl Parser {
     }
 
     /// Whether `cond` is the nil test `postfix_chain` desugars `a&.b` to.
-    fn is_safe_nav(cond: &Expr) -> bool {
+    pub(crate) fn is_safe_nav(cond: &Expr) -> bool {
         matches!(cond, Expr::Call { recv: Some(r), name, .. } if name == "nil?"
             && matches!(&**r, Expr::Assign(t, _)
                 if matches!(&**t, Expr::Var(VarKind::Local, n) if n.starts_with("__safenav"))))
@@ -3050,11 +3050,8 @@ impl Parser {
         while self.eat_kw("rescue") {
             let mut classes = Vec::new();
             // The entries evaluated at match time: `*error_classes`, and any
-            // that is not a plain constant (`rescue klass`, `rescue errors[:x]`).
+            // that is not a bare constant (`rescue Foo::Bar`, `rescue klass`).
             let mut runtime = Vec::new();
-            // optional list of exception class names, each possibly namespaced
-            // (`rescue Foo::Bar => e`) or top-level-scoped (`rescue ::NameError`)
-            // — stored under its qualified name.
             while !self.is_op("=>")
                 && !self.is_kw("then")
                 && !matches!(self.peek(), Tok::Newline | Tok::Semicolon)
@@ -3063,9 +3060,11 @@ impl Parser {
                     runtime.push(Expr::Splat(Box::new(self.ternary()?)));
                 } else {
                     let e = self.ternary()?;
-                    match Self::const_ref_path(&e) {
-                        Some(path) => classes.push(path),
-                        None => runtime.push(e),
+                    match e {
+                        Expr::Var(VarKind::Const, name) if !name.starts_with("::") => {
+                            classes.push(name)
+                        }
+                        e => runtime.push(e),
                     }
                 }
                 if !self.eat_op(",") {

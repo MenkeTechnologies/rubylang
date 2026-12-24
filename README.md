@@ -184,9 +184,11 @@ Implemented and checked against the reference `ruby`:
   heredocs, `:"…"` symbols, regex literals and `%W[]` / `%I[]` arrays.
 - **Standard library** — `Marshal` (MRI's 4.8 byte format), and
   `require`-able builtin libs including `json`, `set`, `date`/`time`, `securerandom`, `digest`, `base64`, `ostruct`, `socket`
-  (`TCPServer`/`TCPSocket`), `sqlite3`, and `fiddle`, plus bundled pure-Ruby
-  `uri`, `csv`, `optparse`, and `yaml` (common-surface subsets, loaded from the
-  binary with no external files).
+  (`TCPServer`/`TCPSocket`), `sqlite3`, and `fiddle`, plus libraries loaded
+  from the binary with no external files: Ruby's own pure-Ruby sources
+  (`stdlib/ruby`: `csv`, `optparse`, `logger`, `fileutils`, `open3`, `tempfile`,
+  `prime`, `matrix`, `pstore`, …) and common-surface versions of `uri`, `yaml`
+  and `pathname` (`stdlib`).
 - **Database persistence** — `require "sqlite3"` gives a real, on-disk
   `SQLite3::Database` backed by a bundled SQLite (compiled in-tree, no external
   gem or FFI). The core sqlite3-gem shape: `SQLite3::Database.new(path)` /
@@ -346,7 +348,7 @@ harness** — `cargo run --bin parity` diffs the snippet corpus
 `tests/parity.rs` replays the frozen outputs in CI with no `ruby` installed.
 Unimplemented METHODS raise `undefined method` rather than answering a
 plausible value. That guarantee does not extend to unimplemented CONSTANTS: a
-few native pseudo-modules (`FileUtils`, `Socket`) leave their constant bound to
+few native pseudo-modules (`Socket`) leave their constant bound to
 `nil` instead of raising `NameError`, a bare undefined identifier evaluates to
 `nil` rather than raising `NameError`, and a handful of flag-valued APIs answer
 a wrong number rather than refusing. BUGS.md lists them. (`Errno` is no longer

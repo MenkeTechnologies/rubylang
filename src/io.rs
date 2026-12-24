@@ -1693,7 +1693,11 @@ pub fn class_method(
                         return Err(errno_error(libc::EBADF, "", None));
                     }
                     let class = if cls == "File" { "File" } else { "IO" };
-                    alloc(Stream::new(*fd as RawFd, &mode, None, class))
+                    let path = match args.last().and_then(|o| sym_opt(o, "path")) {
+                        None | Some(Value::Undef) => None,
+                        Some(p) => Some(path_arg(&p)?),
+                    };
+                    alloc(Stream::new(*fd as RawFd, &mode, path, class))
                 }
                 path if cls == "File" => open_file(&path_arg(path)?, &mode)?,
                 v => {

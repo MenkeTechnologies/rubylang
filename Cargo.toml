@@ -88,6 +88,9 @@ flate2 = "1"
 # Ruby Hash preserves insertion order (observable in `each`/`to_a`/inspect).
 indexmap = "2"
 
+# The SHA-2 family of `Digest` (pure Rust).
+sha2 = "0.10"
+
 # rkyv-backed bytecode cache at ~/.rubylang/scripts.rkyv (mirrors zshrs/elisprs):
 # the outer shard is a zero-copy rkyv archive; the inner per-script fusevm::Chunk
 # is bincode (fusevm::Chunk is serde-owned, not rkyv::Archive). Versioned from

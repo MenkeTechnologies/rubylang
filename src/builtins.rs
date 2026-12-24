@@ -85,6 +85,10 @@ pub fn install(vm: &mut VM) {
     vm.register_builtin(ops::CALL_ARR_BLK, b_call_arr_blk);
     vm.register_builtin(ops::CALL_METHOD_ARR_BLK, b_call_method_arr_blk);
     vm.register_builtin(ops::DEFINED_DESC, b_defined_desc);
+    vm.register_builtin(ops::DEFINED_CALL, b_defined_call);
+    vm.register_builtin(ops::YIELD_ARR, b_yield_arr);
+    vm.register_builtin(ops::SUPER_ARR, b_super_arr);
+    vm.register_builtin(ops::SUPER_ARR_BLK, b_super_arr_blk);
     vm.register_builtin(ops::DEFINE_SINGLETON, b_define_singleton);
     vm.register_builtin(ops::DEFINE_METHOD_DYN, b_define_method_dyn);
     vm.register_builtin(ops::FIRE_HOOK, b_fire_hook);
@@ -146,6 +150,46 @@ pub(crate) fn is_kernel_function(name: &str) -> bool {
     )
 }
 
+/// `defined?(recv.name)` with `recv` evaluated: a public method, or one its
+/// `respond_to_missing?` claims.
+fn b_defined_call(vm: &mut VM, argc: u8) -> Value {
+    // A third operand says the receiver comes in an Array, nil if it raised.
+    if argc == 3 {
+        vm.pop();
+    }
+    let name = vm.pop();
+    let mut recv = vm.pop();
+    if argc == 3 {
+        let Some(wrapped) = with_host(|h| h.as_array(&recv)) else {
+            return Value::Undef;
+        };
+        recv = wrapped.into_iter().next().unwrap_or(Value::Undef);
+    }
+    let sym = with_host(|h| {
+        let n = h.to_s(&name);
+        h.new_symbol(&n)
+    });
+    match at_call_site(vm, None, || dispatch(&recv, "respond_to?", &[sym], None)) {
+        Ok(v) if with_host(|h| h.truthy(&v)) => new_str("method".to_string()),
+        Ok(_) if protected_callable(&recv, &name_of(&name)) => new_str("method".to_string()),
+        Ok(_) => Value::Undef,
+        Err(e) => abort(vm, e),
+    }
+}
+
+/// Whether `name` is a protected method of `recv` that the current `self` may
+/// call, being an instance of the class that owns it.
+fn protected_callable(recv: &Value, name: &str) -> bool {
+    with_host(|h| {
+        let Some(cls) = h.object_class(recv) else {
+            return false;
+        };
+        h.method_visibility(&cls, name) == crate::host::Visibility::Protected
+            && h.find_method_owner(&cls, name)
+                .is_some_and(|(_, owner)| h.is_a(&h.current_self(), &owner))
+    })
+}
+
 /// `defined?(operand)` runtime check for a named operand: returns the Ruby
 /// description string (`"constant"`, `"local-variable"`, …) or nil when the
 /// thing is not defined. The compiler passes a `kind` tag and the `name`.
@@ -155,17 +199,12 @@ fn b_defined_desc(vm: &mut VM, _: u8) -> Value {
     let set = |v: Value| !matches!(v, Value::Undef);
     let desc: Option<&str> = match kind.as_str() {
         "const" => {
-            // A *qualified* name (`A::B`) is defined only if it is actually
-            // registered — the builtin-exception name heuristic (`*Error`) must not
-            // fire on it, or `defined?(Mustermann::Error)` falsely reports a
-            // constant before the module defines it (skipping the `unless defined?`
-            // guard that gems use to define it once).
             let defined = with_host(|h| {
                 set(h.get_const(&name))
                     || h.has_const(&name)
                     || h.class_exists(&name)
                     || h.is_builtin_class(&name)
-            }) || (builtin_exception_const(&name));
+            });
             defined.then_some("constant")
         }
         // A variable assigned nil is defined: nil and unset share `Undef`, so
@@ -192,6 +231,9 @@ fn b_defined_desc(vm: &mut VM, _: u8) -> Value {
             } else {
                 None
             }
+        }
+        "func" => {
+            (with_host(|h| h.responds_to(&name)) || is_kernel_function(&name)).then_some("method")
         }
         "yield" => current_block().is_some().then_some("yield"),
         "super" => super_defined().then_some("super"),
@@ -310,9 +352,7 @@ fn b_call_arr_blk(vm: &mut VM, _: u8) -> Value {
     let arr = vm.pop();
     let name = name_of(&vm.pop());
     let args = with_host(|h| h.as_array(&arr).unwrap_or_default());
-    let home = owns
-        .then(|| crate::host::enter_block_home(block.as_ref()))
-        .flatten();
+    let call = BlockCall::enter(owns, block.as_ref());
     let site = block
         .as_ref()
         .map(|_| (with_host(|h| h.current_self()), name.as_str()));
@@ -320,11 +360,7 @@ fn b_call_arr_blk(vm: &mut VM, _: u8) -> Value {
     let out = at_call_site(vm, site, || {
         with_builtin_frame(&this, &name, &args, dispatch_call(&name, &args, block))
     });
-    crate::host::leave_block_home(home);
-    match out {
-        Ok(v) => finish_block_call(vm, owns, v),
-        Err(e) => abort(vm, e),
-    }
+    call.finish(vm, out)
 }
 
 /// Method call with a spread argument array and a block:
@@ -339,18 +375,12 @@ fn b_call_method_arr_blk(vm: &mut VM, _: u8) -> Value {
     if let Err(e) = check_visibility(&recv, &name) {
         return abort(vm, e);
     }
-    let home = owns
-        .then(|| crate::host::enter_block_home(block.as_ref()))
-        .flatten();
+    let call = BlockCall::enter(owns, block.as_ref());
     let site = block.as_ref().map(|_| (recv.clone(), name.as_str()));
     let out = at_call_site(vm, site, || {
         with_builtin_frame(&recv, &name, &args, dispatch(&recv, &name, &args, block))
     });
-    crate::host::leave_block_home(home);
-    match out {
-        Ok(v) => finish_block_call(vm, owns, v),
-        Err(e) => abort(vm, e),
-    }
+    call.finish(vm, out)
 }
 
 /// Method call with a spread argument array: stack `[recv, name, args_array]`.
@@ -374,8 +404,20 @@ fn b_getself(_vm: &mut VM, _: u8) -> Value {
     with_host(|h| h.current_self())
 }
 
+/// The argument array a `*_ARR` call op takes.
+fn pop_arg_array(vm: &mut VM) -> Vec<Value> {
+    let arr = vm.pop();
+    with_host(|h| h.as_array(&arr).unwrap_or_default())
+}
+fn b_super_arr(vm: &mut VM, _: u8) -> Value {
+    let args = pop_arg_array(vm);
+    super_args(vm, args)
+}
 fn b_super(vm: &mut VM, argc: u8) -> Value {
     let args = pop_n(vm, argc as usize);
+    super_args(vm, args)
+}
+fn super_args(vm: &mut VM, args: Vec<Value>) -> Value {
     match at_call_site(vm, None, || crate::host::call_super(Some(args))) {
         Ok(v) => propagate(vm, v),
         Err(e) => abort(vm, e),
@@ -394,20 +436,27 @@ fn b_super_blk(vm: &mut VM, argc: u8) -> Value {
     let block = block_operand(vm.pop());
     let owns = crate::host::take_block_literal();
     let args = pop_n(vm, argc.saturating_sub(1) as usize);
-    match at_call_site(vm, None, || crate::host::call_super_blk(Some(args), block)) {
-        Ok(v) => finish_block_call(vm, owns, v),
-        Err(e) => abort(vm, e),
-    }
+    super_args_blk(vm, args, block, owns)
+}
+fn b_super_arr_blk(vm: &mut VM, _: u8) -> Value {
+    let block = block_operand(vm.pop());
+    let owns = crate::host::take_block_literal();
+    let args = pop_arg_array(vm);
+    super_args_blk(vm, args, block, owns)
+}
+fn super_args_blk(vm: &mut VM, args: Vec<Value>, block: Option<Value>, owns: bool) -> Value {
+    let call = BlockCall::enter(owns, block.as_ref());
+    let out = at_call_site(vm, None, || crate::host::call_super_blk(Some(args), block));
+    call.finish(vm, out)
 }
 
 /// `super { blk }` — forward args, pass a new block (the proc on top of stack).
 fn b_super_fwd_blk(vm: &mut VM, _: u8) -> Value {
     let block = block_operand(vm.pop());
     let owns = crate::host::take_block_literal();
-    match at_call_site(vm, None, || crate::host::call_super_blk(None, block)) {
-        Ok(v) => finish_block_call(vm, owns, v),
-        Err(e) => abort(vm, e),
-    }
+    let call = BlockCall::enter(owns, block.as_ref());
+    let out = at_call_site(vm, None, || crate::host::call_super_blk(None, block));
+    call.finish(vm, out)
 }
 
 fn b_begin(vm: &mut VM, _: u8) -> Value {
@@ -939,13 +988,39 @@ fn propagate(vm: &mut VM, v: Value) -> Value {
 /// block-taking method left it pending, and `propagate` then halted the whole
 /// chunk — which is why `p([1,2,3].find { break 99 })` printed nothing at all
 /// instead of `99`.
-fn finish_block_call(vm: &mut VM, owns_break: bool, v: Value) -> Value {
-    if owns_break {
-        if let Some(bv) = take_break() {
-            return bv;
+struct BlockCall {
+    owns_break: bool,
+    home: Option<u64>,
+    block: Option<Value>,
+}
+
+impl BlockCall {
+    fn enter(owns_break: bool, block: Option<&Value>) -> Self {
+        BlockCall {
+            owns_break,
+            home: owns_break
+                .then(|| crate::host::enter_block_home(block))
+                .flatten(),
+            block: block.cloned(),
         }
     }
-    propagate(vm, v)
+
+    fn finish(self, vm: &mut VM, out: Result<Value, String>) -> Value {
+        crate::host::leave_block_home(self.home);
+        let v = match out {
+            Ok(v) => v,
+            Err(e) => return abort(vm, e),
+        };
+        if self.owns_break {
+            let own = self.home.and_then(crate::host::take_break_out);
+            if let Some(bv) = own.or_else(take_break) {
+                return bv;
+            }
+        } else if let Some(b) = &self.block {
+            crate::host::defer_break(b);
+        }
+        propagate(vm, v)
+    }
 }
 fn b_setlocal(vm: &mut VM, _: u8) -> Value {
     let val = vm.pop();
@@ -1030,14 +1105,8 @@ fn b_getconst(vm: &mut VM, _: u8) -> Value {
             return v;
         }
         // An unassigned constant that names a class (user-defined, or a builtin
-        // exception like `RuntimeError`) resolves to a class reference. The
-        // builtin-exception fallback is a name heuristic (`*Error`), so it must
-        // only fire for an unqualified candidate — otherwise a namespaced miss
-        // like `Foo::NegativeError` would spuriously resolve and shadow the real
-        // top-level `NegativeError` later in the candidate chain.
-        if with_host(|h| h.class_exists(name) || h.is_builtin_class(name))
-            || (builtin_exception_const(name))
-        {
+        // exception like `RuntimeError`) resolves to a class reference.
+        if with_host(|h| h.class_exists(name) || h.is_builtin_class(name)) {
             return with_host(|h| h.class_ref(name));
         }
         // A pending `autoload name, "path"`: require the file (once), then retry
@@ -1119,23 +1188,6 @@ fn const_miss(encoded: &str) -> Result<Value, String> {
 
 /// Builtin exception class names that resolve to a class reference even without
 /// a user `class` definition.
-fn is_builtin_exception(name: &str) -> bool {
-    name.ends_with("Error")
-        || matches!(
-            name,
-            "Exception" | "StopIteration" | "SystemExit" | "SignalException" | "Interrupt"
-        )
-        || name.starts_with("Errno::")
-}
-
-/// Whether `name` resolves to a BUILTIN exception class rather than a namespaced
-/// user one. A `::` in the name normally means a user class (`Foo::BarError`),
-/// so it is excluded — except the `Errno::` family, which MRI defines itself and
-/// which `rescue Errno::ENOENT` has to find.
-fn builtin_exception_const(name: &str) -> bool {
-    is_builtin_exception(name) && (!name.contains("::") || name.starts_with("Errno::"))
-}
-
 /// `Errno::<NAME>` for a raw OS error number, or `None` when the number is one
 /// this table does not name.
 ///
@@ -1225,13 +1277,13 @@ fn errno_table() -> &'static [(i32, &'static str)] {
 /// Whether `cls` is an exception class — a builtin one, or a user class whose
 /// superclass chain reaches a builtin exception (e.g. `class MyErr < StandardError`).
 pub(crate) fn is_exception_class(cls: &str) -> bool {
-    if is_builtin_exception(cls) {
+    if crate::host::is_builtin_exception_name(cls) {
         return true;
     }
     with_host(|h| {
         let mut cur = h.superclass_of(cls);
         while let Some(name) = cur {
-            if is_builtin_exception(&name) {
+            if crate::host::is_builtin_exception_name(&name) {
                 return true;
             }
             cur = h.superclass_of(&name);
@@ -1492,9 +1544,7 @@ fn b_call_blk(vm: &mut VM, argc: u8) -> Value {
     let block = block_operand(vals.pop().unwrap_or(Value::Undef));
     let owns = crate::host::take_block_literal();
     let name = name_of(&vals.remove(0));
-    let home = owns
-        .then(|| crate::host::enter_block_home(block.as_ref()))
-        .flatten();
+    let call = BlockCall::enter(owns, block.as_ref());
     let site = block
         .as_ref()
         .map(|_| (with_host(|h| h.current_self()), name.as_str()));
@@ -1502,11 +1552,7 @@ fn b_call_blk(vm: &mut VM, argc: u8) -> Value {
     let out = at_call_site(vm, site, || {
         with_builtin_frame(&this, &name, &vals, dispatch_call(&name, &vals, block))
     });
-    crate::host::leave_block_home(home);
-    match out {
-        Ok(v) => finish_block_call(vm, owns, v),
-        Err(e) => abort(vm, e),
-    }
+    call.finish(vm, out)
 }
 fn b_call_method(vm: &mut VM, argc: u8) -> Value {
     let mut vals = pop_n(vm, argc as usize);
@@ -1531,18 +1577,12 @@ fn b_call_method_blk(vm: &mut VM, argc: u8) -> Value {
     if let Err(e) = check_visibility(&recv, &name) {
         return abort(vm, e);
     }
-    let home = owns
-        .then(|| crate::host::enter_block_home(block.as_ref()))
-        .flatten();
+    let call = BlockCall::enter(owns, block.as_ref());
     let site = block.as_ref().map(|_| (recv.clone(), name.as_str()));
     let out = at_call_site(vm, site, || {
         with_builtin_frame(&recv, &name, &vals, dispatch(&recv, &name, &vals, block))
     });
-    crate::host::leave_block_home(home);
-    match out {
-        Ok(v) => finish_block_call(vm, owns, v),
-        Err(e) => abort(vm, e),
-    }
+    call.finish(vm, out)
 }
 
 // ---- constructors ---------------------------------------------------------
@@ -1744,6 +1784,13 @@ fn b_regex_once(vm: &mut VM, _: u8) -> Value {
 }
 fn b_yield(vm: &mut VM, argc: u8) -> Value {
     let args = pop_n(vm, argc as usize);
+    yield_args(vm, args)
+}
+fn b_yield_arr(vm: &mut VM, _: u8) -> Value {
+    let args = pop_arg_array(vm);
+    yield_args(vm, args)
+}
+fn yield_args(vm: &mut VM, args: Vec<Value>) -> Value {
     let Some(block) = current_block() else {
         // MRI raises LocalJumpError here, not RuntimeError — the sibling `catch`
         // path already did, so only this one answered with the wrong class.
@@ -1754,7 +1801,9 @@ fn b_yield(vm: &mut VM, argc: u8) -> Value {
         );
         return abort(vm, e);
     };
-    match at_call_site(vm, None, || call_proc(&block, &args)) {
+    let out = at_call_site(vm, None, || call_proc(&block, &args));
+    crate::host::defer_break(&block);
+    match out {
         Ok(v) => propagate(vm, v),
         Err(e) => abort(vm, e),
     }
@@ -2035,6 +2084,16 @@ fn dispatch_call(name: &str, args: &[Value], block: Option<Value>) -> Result<Val
                     with_host(|h| h.mark_module_function(&cls));
                 }
             }
+            if name == "module_function" {
+                for a in args {
+                    let m = name_of(a);
+                    with_host(|h| {
+                        if let Some((def, _)) = h.find_method_owner(&cls, &m) {
+                            h.add_class_method(&cls, &m, def);
+                        }
+                    });
+                }
+            }
             if let Some(vis) = visibility_directive(name) {
                 for a in args {
                     let m = name_of(a);
@@ -2079,6 +2138,8 @@ fn dispatch_call(name: &str, args: &[Value], block: Option<Value>) -> Result<Val
                     | "import_methods"
             )
             || with_host(|h| h.class_responds_to(&cls, name))
+            // A native class method, from one a program added beside it.
+            || crate::arity_table::lookup(&format!("#<Class:{cls}>"), name).is_some()
         {
             return dispatch_classref(&cls, name, args, block);
         }
@@ -3389,8 +3450,7 @@ fn dispatch_resolved(
             return Ok(recv.clone());
         }
         // `enum_for(method=:each, *args)` / `to_enum` — an Enumerator that drives
-        // `method`. rubylang materializes eagerly: run the method with a collector
-        // block and wrap the yielded values.
+        // `method`. A native method is run at once and its values collected.
         "to_enum" | "enum_for" => {
             let method = args
                 .first()
@@ -3422,7 +3482,11 @@ fn dispatch_resolved(
             // answers `first(n)`, `lazy` and `next`.
             let ruby_defined = user_method.is_some()
                 || with_host(|h| h.object_class(recv).is_some())
-                || with_host(|h| h.find_singleton_method(recv, &method).is_some());
+                || with_host(|h| h.find_singleton_method(recv, &method).is_some())
+                || with_host(|h| {
+                    h.classref_name(recv)
+                        .is_some_and(|c| h.find_class_method(&c, &method).is_some())
+                });
             if ruby_defined {
                 let size = match &block {
                     Some(b) => GenSize::Call(b.clone(), rest.clone()),
@@ -3431,22 +3495,12 @@ fn dispatch_resolved(
                 return method_enumerator(recv, &method, &rest, size);
             }
             let sink = with_host(|h| h.new_enum_sink());
-            let ret = if let Some(def) = &user_method {
-                crate::host::run_top_method(def, recv.clone(), &method, &rest, Some(sink))?
-            } else {
-                dispatch(recv, &method, &rest, Some(sink))?
-            };
+            dispatch(recv, &method, &rest, Some(sink))?;
             let collected = with_host(|h| h.take_enum_sink());
             let e = with_host(|h| h.new_enumerator(collected, &method));
             // `Enumerator#size` of a `to_enum` is its size block's answer, nil
             // without one — never the count it happens to yield.
             with_host(|h| h.set_enum_size_fn(&e, block.clone(), rest.clone()));
-            // Over a user method, what the enumerator's `each` (and the
-            // `StopIteration#result` at its end) answers is that method's own
-            // return value, its `yield`s having answered nil.
-            if user_method.is_some() || with_host(|h| h.object_class(recv)).is_some() {
-                with_host(|h| h.set_enum_source(&e, ret));
-            }
             // It inspects as the receiver and method, whatever `each` answers.
             let label = enum_label(recv, &method, &rest);
             with_host(|h| h.set_enum_label(&e, label));
@@ -3481,6 +3535,12 @@ fn dispatch_resolved(
                     || h.generator_block(recv).is_some()
             }) {
                 recv.clone()
+            } else if with_host(|h| {
+                (h.object_class(recv).is_some() || h.classref_name(recv).is_some())
+                    && h.is_a(recv, "Enumerable")
+            }) {
+                // An object's own `each` runs as the pipeline asks for elements.
+                method_enumerator(recv, "each", &[], GenSize::Fixed(Value::Undef))?
             } else {
                 // Anything else materializes. It has to go through `to_a`, not
                 // `as_array`: a Hash, a Set and an Enumerator are all enumerable
@@ -3689,6 +3749,16 @@ fn dispatch_resolved(
             {
                 return Ok(Value::Bool(true));
             }
+            // A method a subclass of a built-in class (`class H < Hash`) adds.
+            let derived = with_host(|h| h.derived_class(recv));
+            if derived.is_some_and(|c| {
+                with_host(|h| {
+                    h.find_method_owner(&c, &m).is_some()
+                        && h.method_visibility(&c, &m) == crate::host::Visibility::Public
+                })
+            }) {
+                return Ok(Value::Bool(true));
+            }
             if let Some(cls) = with_host(|h| h.object_class(recv)) {
                 if with_host(|h| h.find_method_owner(&cls, &m)).is_some()
                     || with_host(|h| h.find_define_method(&cls, &m)).is_some()
@@ -3812,6 +3882,9 @@ fn dispatch_resolved(
                         return Ok(Value::Bool(true));
                     }
                 }
+                if native_surface(&cls).contains(&m.as_str()) {
+                    return Ok(Value::Bool(true));
+                }
                 // OpenStruct responds to a current attribute's reader and writer,
                 // plus the container methods. A writer for a not-yet-set field is
                 // not reported (MRI only adds it once assigned).
@@ -3918,7 +3991,9 @@ fn dispatch_resolved(
                 // gem-specific class methods, and Rails walks `ancestors` calling
                 // `respond_to?(:initializers)` on each — a permissive BasicObject/
                 // Object would wrongly claim the method and then fail on the call.
+                // Neither do the classes whose own methods `arity_table` lists.
                 let permissive = with_host(|h| h.is_builtin_class(&cname))
+                    && !crate::arity_table::lists_singleton(&cname)
                     && !matches!(cname.as_str(), "BasicObject" | "Object");
                 return Ok(Value::Bool(permissive));
             }
@@ -4690,6 +4765,10 @@ pub(crate) fn dispatch_classref(
                 });
                 Ok(o)
             }
+            "urandom" => {
+                let bytes = secure_random_bytes(to_int(&args[0])?.max(0) as usize)?;
+                Ok(with_host(|h| h.new_byte_string(bytes, "ASCII-8BIT")))
+            }
             "rand" => random_rand(Gen::Default, args),
             "random_number" => random_number(Gen::Default, args),
             "bytes" => random_bytes(Gen::Default, args),
@@ -4706,23 +4785,8 @@ pub(crate) fn dispatch_classref(
             )),
         };
     }
-    // `StringIO.new(initial="")` — a String-backed IO. The buffer and read cursor
-    // live in the `buf`/`pos` ivars (see `stringio_method`).
-    if cls == "StringIO" && name == "new" {
-        let init = args.first().map(arg_str).unwrap_or_default();
-        // An `"a"` mode string appends every write at the end.
-        let append = args
-            .get(1)
-            .and_then(|m| with_host(|h| h.as_str(m)))
-            .is_some_and(|m| m.starts_with('a'));
-        return Ok(with_host(|h| {
-            let obj = h.new_object("StringIO");
-            let sv = h.new_string(init);
-            h.set_ivar_of(&obj, "buf", sv);
-            h.set_ivar_of(&obj, "pos", Value::Int(0));
-            h.set_ivar_of(&obj, "append", Value::Bool(append));
-            obj
-        }));
+    if cls == "StringIO" && (name == "new" || name == "open") {
+        return crate::stringio::new(args, block.filter(|_| name == "open"));
     }
     // `Struct.new([class_name,] :a, :b [, keyword_init: true])` defines a new
     // struct class and returns a reference to it (usually assigned to a
@@ -4893,7 +4957,7 @@ pub(crate) fn dispatch_classref(
                         "tried to create Proc object without a block",
                     )
                 })?;
-                return Ok(crate::host::new_fiber(b));
+                return crate::host::new_fiber(b);
             }
             "yield" => {
                 let v = match args {
@@ -5195,6 +5259,42 @@ pub(crate) fn dispatch_classref(
             }
             "[]" => return Ok(with_host(|h| h.new_set(args.to_vec()))),
             _ => {}
+        }
+    }
+    // `String.try_convert(x)`: `x` itself, what its conversion method answers, or
+    // nil for an object with neither.
+    if name == "try_convert" && args.len() == 1 {
+        let method = match cls {
+            "String" => "to_str",
+            "Array" => "to_ary",
+            "Hash" => "to_hash",
+            "Integer" => "to_int",
+            "Regexp" => "to_regexp",
+            "IO" => "to_io",
+            _ => "",
+        };
+        let x = &args[0];
+        if with_host(|h| h.is_a(x, cls)) {
+            return Ok(x.clone());
+        }
+        if !method.is_empty() {
+            if !probe_dispatch(x, "respond_to?", &[with_host(|h| h.new_symbol(method))])
+                .is_some_and(|r| with_host(|h| h.truthy(&r)))
+            {
+                return Ok(Value::Undef);
+            }
+            let r = dispatch(x, method, &[], None)?;
+            if matches!(r, Value::Undef) || with_host(|h| h.is_a(&r, cls)) {
+                return Ok(r);
+            }
+            let from = type_name_for(x);
+            return Err(raise_exc(
+                "TypeError",
+                &format!(
+                    "can't convert {from} to {cls} ({from}#{method} gives {})",
+                    type_name_for(&r)
+                ),
+            ));
         }
     }
     // `OpenStruct.new(field: val, ...)` — a struct whose attributes are set from
@@ -6469,6 +6569,13 @@ pub(crate) fn dispatch_classref(
                     }
                 }
             }
+            // `extend Enumerable`: derived from the class's own `each`.
+            let class_ref = with_host(|h| h.class_ref(cls));
+            if with_host(|h| h.is_a(&class_ref, "Enumerable")) {
+                if let Some(r) = enumerable_method(&class_ref, name, args, block.clone())? {
+                    return Ok(r);
+                }
+            }
             // A bare `module_function` module (`Rack::Utils`) exposes its instance
             // methods as module methods too. When no class method matched above but
             // the module ran `module_function` and defines the instance method
@@ -6617,11 +6724,8 @@ fn const_lookup(name: &str) -> Option<Value> {
         None
     })
     .or_else(|| {
-        // The `*Error`/`Exception` name heuristic resolves a *bare* builtin
-        // exception (`rescue RuntimeError`). It must not fire on a qualified name
-        // (`Mustermann::AST::Node::FooError`), which is a user constant that is
-        // absent unless registered — matching the `defined?` const check.
-        if builtin_exception_const(name) {
+        // A builtin exception (`rescue RuntimeError`).
+        if crate::host::is_builtin_exception_name(name) {
             Some(with_host(|h| h.class_ref(name)))
         } else {
             None
@@ -7024,9 +7128,13 @@ pub(crate) fn dispatch_object_native(
             return Ok(r);
         }
     }
-    // StringIO: a String-backed IO (buffer + read cursor in the `buf`/`pos` ivars).
-    if cls == "StringIO" {
-        return stringio_method(recv, name, args, block);
+    if with_host(|h| h.is_a(recv, "StringIO")) {
+        if let Some(r) = crate::stringio::method(recv, name, args, block.clone()) {
+            return r;
+        }
+        if let Some(r) = enumerable_method(recv, name, args, block.clone())? {
+            return Ok(r);
+        }
     }
     // An Encoding object. `inspect` is the host formatter's; `name`/`to_s` do
     // not load an autoload encoding, while `names`, `dummy?` and
@@ -7060,7 +7168,7 @@ pub(crate) fn dispatch_object_native(
     // A `Digest::SHA256`/`SHA1`/`MD5` INSTANCE (`Digest::SHA256.new`), which
     // accumulates data via `<<`/`update` and finalizes with `hexdigest`/`digest`.
     // ActiveSupport::Digest / ActionDispatch ETag computation streams the body in.
-    if matches!(cls, "Digest::SHA256" | "Digest::SHA1" | "Digest::MD5") {
+    if DIGESTS.contains(&cls) {
         if let Some(r) = digest_instance_method(recv, cls, name, args)? {
             return Ok(r);
         }
@@ -7448,6 +7556,78 @@ fn rb_cmpint(v: &Value) -> Result<i64, String> {
     Ok(if with_host(|h| h.truthy(&lt)) { -1 } else { 0 })
 }
 
+/// The public methods of the object classes whose instances are dispatched
+/// natively, for `respond_to?`.
+fn native_surface(class: &str) -> &'static [&'static str] {
+    match class {
+        "StringIO" => crate::stringio::METHODS,
+        "Mutex" | "Thread::Mutex" => &[
+            "lock",
+            "unlock",
+            "try_lock",
+            "locked?",
+            "owned?",
+            "synchronize",
+            "sleep",
+        ],
+        "Monitor" => &[
+            "enter",
+            "exit",
+            "try_enter",
+            "synchronize",
+            "mon_enter",
+            "mon_exit",
+            "mon_synchronize",
+            "mon_locked?",
+            "mon_owned?",
+            "new_cond",
+            "wait_for_cond",
+        ],
+        "Queue" | "Thread::Queue" | "SizedQueue" | "Thread::SizedQueue" => &[
+            "push",
+            "<<",
+            "enq",
+            "pop",
+            "shift",
+            "deq",
+            "size",
+            "length",
+            "empty?",
+            "num_waiting",
+            "clear",
+            "close",
+            "closed?",
+            "freeze",
+        ],
+        "ConditionVariable" | "Thread::ConditionVariable" => &["wait", "signal", "broadcast"],
+        "ERB" => &[
+            "result",
+            "result_with_hash",
+            "run",
+            "src",
+            "filename",
+            "lineno",
+        ],
+        c if DIGESTS.contains(&c) => &[
+            "update",
+            "<<",
+            "file",
+            "reset",
+            "hexdigest",
+            "hexdigest!",
+            "digest",
+            "digest!",
+            "base64digest",
+            "digest_length",
+            "length",
+            "size",
+            "block_length",
+            "name",
+        ],
+        _ => &[],
+    }
+}
+
 /// Whether `class` gets `method` from a built-in mixin — `Comparable`'s
 /// `<=>`-derived operators or `Enumerable`'s `each`-derived methods.
 ///
@@ -7564,9 +7744,21 @@ fn enumerable_method(
     if name == "chain" {
         return Ok(Some(make_enum_chain(recv, args)));
     }
+    if matches!((name, args), ("first" | "take", [Value::Int(0)])) {
+        return Ok(Some(new_arr(Vec::new())));
+    }
+    if is_enumerable_walk(name, args, block.is_some()) {
+        return enumerable_walk(recv, name, args, block.as_ref()).map(Some);
+    }
+    // Without a block these answer an Enumerator over the call itself.
+    if block.is_none() && is_enumerable_walk(name, args, true) && blockless_enum_method(name, args)
+    {
+        return method_enumerator(recv, name, args, GenSize::Fixed(Value::Undef)).map(Some);
+    }
     let elems = enum_to_vec(recv)?;
     let arr = with_host(|h| h.new_array(elems));
     let out = enum_delegate(&arr, name, args, block)?;
+
     // The Array dispatcher recorded the TEMPORARY array as the Enumerator's
     // source; the real one is this receiver (`(1..3).each_with_index` inspects as
     // `#<Enumerator: 1..3:each_with_index>`, not as the materialized array).
@@ -13656,7 +13848,7 @@ fn str_crypt(key: &[u8], salt: &Value) -> Result<Value, String> {
 
 /// MRI `StringValue`: a String as is, an object defining `to_str` through it,
 /// anything else the `no implicit conversion of X into String` TypeError.
-fn implicit_str(v: &Value) -> Result<String, String> {
+pub(crate) fn implicit_str(v: &Value) -> Result<String, String> {
     if let Some(s) = with_host(|h| h.as_str(v)) {
         return Ok(s);
     }
@@ -13929,21 +14121,6 @@ fn split_lines_sep(s: &str, args: &[Value]) -> Vec<String> {
             Some(sep) => l.strip_suffix(sep).unwrap_or(l).to_string(),
         };
         out = out.iter().map(strip).collect();
-    }
-    out
-}
-
-fn split_lines(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for c in s.chars() {
-        cur.push(c);
-        if c == '\n' {
-            out.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
     }
     out
 }
@@ -18287,7 +18464,7 @@ fn lazy_pull_with(
         // side effects happen once each, interleaved with the stages' blocks,
         // as in MRI. A pipeline that never stops over an infinite generator
         // (e.g. `.select { false }.first(1)`) loops forever, matching MRI.
-        let mut src = Stream::generator(&gblock);
+        let mut src = Stream::generator(&gblock)?;
         let mut exhausted = false;
         while out.len() < limit {
             let Some(elem) = src.pull()? else {
@@ -18303,6 +18480,8 @@ fn lazy_pull_with(
         }
         if exhausted {
             lazy_flush(ops, &mut state, 0, &mut out, limit)?;
+        } else {
+            src.close()?;
         }
     }
     sink(&mut out)?;
@@ -19242,7 +19421,7 @@ fn dispatch_yielder(recv: &Value, name: &str, args: &[Value]) -> Result<Value, S
                 crate::host::fiber_yield(v)?
             } else {
                 if with_host(|h| h.yielder_push(recv, v)) {
-                    raise_signal_break(Value::Undef);
+                    crate::host::raise_break_out(GENERATOR_LIMIT);
                 }
                 Value::Undef
             };
@@ -19618,6 +19797,9 @@ pub(crate) fn drive_derived(src: &Value, kind: &Derive, yielder: &Value) -> Resu
     }
 }
 
+/// The home id of the break that stops a generator with enough values.
+const GENERATOR_LIMIT: u64 = u64::MAX;
+
 fn drive_generator(gblock: &Value, limit: usize) -> Result<Vec<Value>, String> {
     drive_generator_value(gblock, limit).map(|(buf, _)| buf)
 }
@@ -19631,7 +19813,9 @@ fn drive_generator_value(gblock: &Value, limit: usize) -> Result<(Vec<Value>, Va
     let r = call_proc(gblock, std::slice::from_ref(&yielder));
     let buf = with_host(|h| h.take_enum_sink());
     // Clear the limiter's break (a generator block never breaks on its own).
-    take_break();
+    if crate::host::take_break_out(GENERATOR_LIMIT).is_none() {
+        take_break();
+    }
     Ok((buf, r?))
 }
 
@@ -21586,7 +21770,7 @@ fn generator_external_next(recv: &Value, gblock: &Value, advance: bool) -> Resul
             with_host(|h| h.enum_take_feed(recv)).unwrap_or(Value::Undef),
         ),
         None => {
-            let f = crate::host::new_fiber(gblock.clone());
+            let f = crate::host::new_fiber(gblock.clone())?;
             with_host(|h| h.generator_ext_start(recv, f.clone()));
             (f, with_host(|h| h.new_fiber_yielder()))
         }
@@ -21636,17 +21820,32 @@ enum Stream {
 }
 
 impl Stream {
-    fn generator(gblock: &Value) -> Self {
+    fn generator(gblock: &Value) -> Result<Self, String> {
         if let Some((src, kind @ (Derive::WithIndex(_) | Derive::WithObject(_)))) =
             with_host(|h| h.derive_parts(gblock))
         {
-            return Stream::Paired(Box::new(Stream::generator(&src)), kind);
+            return Ok(Stream::Paired(Box::new(Stream::generator(&src)?), kind));
         }
-        Stream::Gen {
-            fiber: crate::host::new_fiber(gblock.clone()),
+        Ok(Stream::Gen {
+            fiber: crate::host::new_fiber(gblock.clone())?,
             started: false,
             result: None,
             feed: Value::Undef,
+        })
+    }
+
+    /// Stop before the end: the body unwinds from its pending `y.yield`, running
+    /// its `ensure` clauses.
+    fn close(&mut self) -> Result<(), String> {
+        match self {
+            Stream::Gen {
+                fiber,
+                started: true,
+                result: None,
+                ..
+            } => crate::host::fiber_unwind(fiber, GENERATOR_LIMIT),
+            Stream::Paired(inner, _) => inner.close(),
+            _ => Ok(()),
         }
     }
 
@@ -21755,158 +21954,355 @@ fn stream_consume(
     args: &[Value],
     block: Option<&Value>,
 ) -> Result<Value, String> {
-    let spread = matches!(
-        name,
-        "each" | "take_while" | "find_index" | "any?" | "all?" | "none?" | "one?"
-    ) || BLOCK_RESULT_CONSUMERS.contains(&name);
-    let call = |b: &Value, x: &Value| -> Result<Value, String> {
-        match with_host(|h| h.as_array(x)).filter(|_| spread && with_host(|h| h.is_multi_yield(x)))
+    let mut walk = Walk::new(name, args, block)?;
+    while let Some(x) = src.pull()? {
+        let decided = walk.step(x)?;
+        // A `break` in the block: the signal carries the call's value out.
+        if has_pending_signal() {
+            src.close()?;
+            return Ok(Value::Undef);
+        }
+        if let Some(v) = decided {
+            src.close()?;
+            return Ok(v);
+        }
+        src.feed(std::mem::replace(&mut walk.feed, Value::Undef));
+    }
+    // The source ended without deciding. `Enumerator#each_with_index` is
+    // `with_index`, which answers what the underlying `each` did; Range's is
+    // Enumerable's, which answers self.
+    if matches!(name, "each" | "each_with_index" | "with_index") {
+        return Ok(src.result().unwrap_or_else(|| recv.clone()));
+    }
+    walk.finish(recv)
+}
+
+/// One Enumerable method under way: what it has gathered so far, fed an element
+/// at a time by [`stream_consume`] or by the receiver's own `each`
+/// ([`enumerable_walk`]).
+struct Walk {
+    name: String,
+    args: Vec<Value>,
+    block: Option<Value>,
+    /// The block gets the values of a multi-value yield, not their pack.
+    spread: bool,
+    kept: Vec<Value>,
+    groups: IndexMap<RKey, Vec<Value>>,
+    offset: i64,
+    index: i64,
+    hits: usize,
+    /// The block's answer, where a generator's `y.yield` returns it.
+    feed: Value,
+    /// The element at hand came from a `yield` without values.
+    empty: bool,
+}
+
+impl Walk {
+    fn new(name: &str, args: &[Value], block: Option<&Value>) -> Result<Self, String> {
+        Ok(Walk {
+            spread: matches!(
+                name,
+                "each" | "take_while" | "find_index" | "any?" | "all?" | "none?" | "one?" | "count"
+            ) || BLOCK_RESULT_CONSUMERS.contains(&name),
+            kept: match name {
+                "inject" | "reduce" => args.to_vec(),
+                _ => Vec::new(),
+            },
+            groups: IndexMap::new(),
+            offset: if name == "with_index" {
+                with_index_offset(args)?
+            } else {
+                0
+            },
+            index: 0,
+            hits: 0,
+            feed: Value::Undef,
+            empty: false,
+            name: name.to_string(),
+            args: args.to_vec(),
+            block: block.cloned(),
+        })
+    }
+
+    fn call(&self, x: &Value) -> Result<Value, String> {
+        let Some(b) = &self.block else {
+            return Ok(Value::Undef);
+        };
+        if self.empty && self.spread {
+            return call_proc(b, &[]);
+        }
+        match with_host(|h| h.as_array(x))
+            .filter(|_| self.spread && with_host(|h| h.is_multi_yield(x)))
         {
             Some(vals) => call_proc(b, &vals),
             None => call_proc(b, std::slice::from_ref(x)),
         }
-    };
-    let truthy = |v: &Value| with_host(|h| h.truthy(v));
-    let mut kept: Vec<Value> = Vec::new();
-    let offset = if name == "with_index" {
-        with_index_offset(args)?
-    } else {
-        0
-    };
-    let mut index: i64 = 0;
-    let mut hits = 0usize;
-    while let Some(x) = src.pull()? {
-        let decided = match name {
+    }
+
+    fn test(&self, x: &Value) -> Result<bool, String> {
+        let r = self.call(x)?;
+        Ok(with_host(|h| h.truthy(&r)))
+    }
+
+    /// Take one element; an answer means the method is done.
+    fn step(&mut self, x: Value) -> Result<Option<Value>, String> {
+        let decided = match self.name.as_str() {
             // `y.yield` inside the body answers what the block answered.
             "each" | "each_entry" => {
-                if let Some(r) = block.map(|b| call(b, &x)).transpose()? {
-                    src.feed(r);
-                }
+                self.feed = self.call(&x)?;
                 None
             }
             "each_with_index" | "with_index" => {
-                if let Some(b) = block {
-                    src.feed(call_proc(b, &[x.clone(), Value::Int(offset + index)])?);
+                if let Some(b) = &self.block {
+                    self.feed = call_proc(b, &[x, Value::Int(self.offset + self.index)])?;
                 }
                 None
             }
             "each_with_object" => {
-                block
-                    .map(|b| call_proc(b, &[x.clone(), args[0].clone()]))
-                    .transpose()?;
+                if let Some(b) = &self.block {
+                    call_proc(b, &[x, self.args[0].clone()])?;
+                }
                 None
             }
             "each_slice" | "each_cons" => {
-                let n = as_i(&args[0]).max(1) as usize;
-                kept.push(x.clone());
-                if kept.len() == n {
-                    let group = new_arr(kept.clone());
-                    if name == "each_slice" {
-                        kept.clear();
+                let n = as_i(&self.args[0]).max(1) as usize;
+                self.kept.push(x);
+                if self.kept.len() == n {
+                    let group = new_arr(self.kept.clone());
+                    if self.name == "each_slice" {
+                        self.kept.clear();
                     } else {
-                        kept.remove(0);
+                        self.kept.remove(0);
                     }
-                    block.map(|b| call_proc(b, &[group])).transpose()?;
+                    if let Some(b) = &self.block {
+                        call_proc(b, &[group])?;
+                    }
                 }
                 None
             }
-            "find" | "detect" => {
-                let r = call(block.unwrap(), &x)?;
-                truthy(&r).then_some(x)
-            }
+            "first" => match self.args.first() {
+                None => Some(x),
+                Some(n) => self.keep_up_to(x, as_i(n)),
+            },
+            "take" => self.keep_up_to(x, as_i(&self.args[0])),
+            "find" | "detect" => self.test(&x)?.then_some(x),
             "find_index" => {
-                let hit = match block.filter(|_| args.is_empty()) {
-                    Some(b) => truthy(&call(b, &x)?),
-                    None => with_host(|h| h.rb_equal(&x, &args[0])),
+                let hit = match self.block.is_some() && self.args.is_empty() {
+                    true => self.test(&x)?,
+                    false => with_host(|h| h.rb_equal(&x, &self.args[0])),
                 };
-                hit.then_some(Value::Int(index))
+                hit.then_some(Value::Int(self.index))
             }
             "take_while" => {
-                if truthy(&call(block.unwrap(), &x)?) {
-                    kept.push(x);
+                if self.test(&x)? {
+                    self.kept.push(x);
                     None
                 } else {
-                    Some(new_arr(std::mem::take(&mut kept)))
+                    Some(new_arr(std::mem::take(&mut self.kept)))
                 }
             }
             "map" | "collect" => {
-                kept.push(call(block.unwrap(), &x)?);
+                let r = self.call(&x)?;
+                self.kept.push(r);
                 None
             }
             "flat_map" | "collect_concat" => {
-                let r = call(block.unwrap(), &x)?;
+                let r = self.call(&x)?;
                 match with_host(|h| h.as_array(&r)) {
-                    Some(xs) => kept.extend(xs),
-                    None => kept.push(r),
+                    Some(xs) => self.kept.extend(xs),
+                    None => self.kept.push(r),
                 }
                 None
             }
             "filter_map" => {
-                let r = call(block.unwrap(), &x)?;
-                if truthy(&r) {
-                    kept.push(r);
+                let r = self.call(&x)?;
+                if with_host(|h| h.truthy(&r)) {
+                    self.kept.push(r);
                 }
                 None
             }
-            "select" | "filter" | "reject" => {
-                if truthy(&call(block.unwrap(), &x)?) == (name != "reject") {
-                    kept.push(x);
+            "select" | "filter" | "find_all" | "reject" => {
+                if self.test(&x)? == (self.name != "reject") {
+                    self.kept.push(x);
                 }
+                None
+            }
+            "inject" | "reduce" => {
+                let memo = match (self.kept.pop(), &self.block) {
+                    (Some(memo), Some(b)) => call_proc(b, &[memo, x])?,
+                    _ => x,
+                };
+                self.kept.push(memo);
+                None
+            }
+            "group_by" | "partition" => {
+                let r = self.call(&x)?;
+                let key = match self.name.as_str() {
+                    "group_by" => with_host(|h| h.value_to_key(&r)),
+                    _ => with_host(|h| h.value_to_key(&Value::Bool(h.truthy(&r)))),
+                };
+                self.groups.entry(key).or_default().push(x);
                 None
             }
             "include?" | "member?" => {
-                with_host(|h| h.rb_equal(&x, &args[0])).then_some(Value::Bool(true))
+                with_host(|h| h.rb_equal(&x, &self.args[0])).then_some(Value::Bool(true))
             }
             _ => {
-                let hit = match (args.first(), block) {
-                    (None, Some(b)) => truthy(&call(b, &x)?),
-                    _ => predicate_hit(&x, args, block)?,
+                let hit = match (self.args.first(), &self.block) {
+                    (None, Some(_)) => self.test(&x)?,
+                    _ => predicate_hit(&x, &self.args, self.block.as_ref())?,
                 };
-                hits += hit as usize;
-                match name {
+                self.hits += hit as usize;
+                match self.name.as_str() {
                     "any?" if hit => Some(Value::Bool(true)),
                     "all?" if !hit => Some(Value::Bool(false)),
                     "none?" if hit => Some(Value::Bool(false)),
-                    "one?" if hits > 1 => Some(Value::Bool(false)),
+                    "one?" if self.hits > 1 => Some(Value::Bool(false)),
                     _ => None,
                 }
             }
         };
-        // A `break` in the block: the signal carries the call's value out.
-        if has_pending_signal() {
-            return Ok(Value::Undef);
-        }
-        if let Some(v) = decided {
-            return Ok(v);
-        }
-        index += 1;
+        self.index += 1;
+        Ok(decided)
     }
-    // The source ended without deciding.
-    Ok(match name {
-        // `Enumerator#each_with_index` is `with_index`, which answers what the
-        // underlying `each` did; Range's is Enumerable's, which answers self.
-        "each" | "each_with_index" | "with_index" => src.result().unwrap_or_else(|| recv.clone()),
-        "each_entry" | "each_slice" | "each_cons" => {
-            // A short final slice is still handed to the block.
-            if name == "each_slice" && !kept.is_empty() {
-                if let Some(b) = block {
-                    call_proc(b, &[new_arr(kept)])?;
+
+    fn keep_up_to(&mut self, x: Value, n: i64) -> Option<Value> {
+        self.kept.push(x);
+        (self.kept.len() as i64 >= n).then(|| new_arr(std::mem::take(&mut self.kept)))
+    }
+
+    /// The answer once the source has ended without one.
+    fn finish(self, recv: &Value) -> Result<Value, String> {
+        Ok(match self.name.as_str() {
+            "each_entry" | "each_slice" | "each_cons" | "each_with_index" => {
+                // A short final slice is still handed to the block.
+                if self.name == "each_slice" && !self.kept.is_empty() {
+                    if let Some(b) = &self.block {
+                        call_proc(b, &[new_arr(self.kept)])?;
+                    }
                 }
+                recv.clone()
             }
-            recv.clone()
+            "each_with_object" => self.args[0].clone(),
+            "find" | "detect" => match self.args.first() {
+                Some(ifnone) if !matches!(ifnone, Value::Undef) => call_proc(ifnone, &[])?,
+                _ => Value::Undef,
+            },
+            "first" if self.args.is_empty() => Value::Undef,
+            "first" | "take" | "take_while" | "select" | "filter" | "find_all" | "reject" => {
+                new_arr(self.kept)
+            }
+            n if BLOCK_RESULT_CONSUMERS.contains(&n) => new_arr(self.kept),
+            "inject" | "reduce" => self.kept.into_iter().next().unwrap_or(Value::Undef),
+            "group_by" => {
+                let map = self.groups.into_iter().map(|(k, v)| (k, new_arr(v)));
+                let map = map.collect();
+                with_host(|h| h.new_hash(map))
+            }
+            "partition" => {
+                let mut groups = self.groups;
+                let mut side = |b: bool| {
+                    let key = with_host(|h| h.value_to_key(&Value::Bool(b)));
+                    new_arr(groups.swap_remove(&key).unwrap_or_default())
+                };
+                let (yes, no) = (side(true), side(false));
+                new_arr(vec![yes, no])
+            }
+            "find_index" => Value::Undef,
+            "include?" | "member?" | "any?" => Value::Bool(false),
+            "one?" => Value::Bool(self.hits == 1),
+            "count" => Value::Int(self.hits as i64),
+            _ => Value::Bool(true),
+        })
+    }
+}
+
+/// A running [`Walk`], and the answer it reached.
+type WalkSlot = (Option<Walk>, Option<Value>);
+
+thread_local! {
+    /// The walks whose receiver's `each` is running, by home id. One is taken
+    /// out while it handles an element; the answer it reaches is kept here.
+    static WALKS: std::cell::RefCell<std::collections::HashMap<u64, WalkSlot>> =
+        std::cell::RefCell::default();
+}
+
+/// Whether [`enumerable_walk`] answers `name` called with these arguments.
+fn is_enumerable_walk(name: &str, args: &[Value], block: bool) -> bool {
+    match name {
+        "first" => args.is_empty() || matches!(args, [Value::Int(n)] if *n > 0),
+        "take" => matches!(args, [Value::Int(n)] if *n > 0),
+        "find_all" | "group_by" | "partition" => block,
+        "count" => block && args.is_empty(),
+        "inject" | "reduce" => block && (args.is_empty() || args.len() == 1),
+        _ => is_stream_consumer(name, args, block),
+    }
+}
+
+/// An Enumerable method of an object, over its own `each` as that runs: the block
+/// sees each element when it is yielded, and the walk ends `each` as soon as the
+/// answer is known.
+fn enumerable_walk(
+    recv: &Value,
+    name: &str,
+    args: &[Value],
+    block: Option<&Value>,
+) -> Result<Value, String> {
+    let id = crate::host::next_block_home();
+    let walk = Walk::new(name, args, block)?;
+    WALKS.with(|w| w.borrow_mut().insert(id, (Some(walk), None)));
+    let step = with_host(|h| h.new_walk_block(id));
+    let out = dispatch(recv, "each", &[], Some(step));
+    let state = WALKS.with(|w| w.borrow_mut().remove(&id));
+    if crate::host::take_break_out(id).is_some() {
+        return Ok(state.and_then(|(_, answer)| answer).unwrap_or(Value::Undef));
+    }
+    out?;
+    if has_pending_signal() {
+        return Ok(Value::Undef);
+    }
+    match state {
+        Some((Some(walk), None)) => walk.finish(recv),
+        Some((_, Some(answer))) => Ok(answer),
+        _ => Ok(Value::Undef),
+    }
+}
+
+/// One element for walk `id`, from the `yield` in the receiver's `each`.
+pub(crate) fn walk_step(id: u64, args: &[Value]) -> Result<Value, String> {
+    let x = match args {
+        [] => Value::Undef,
+        [one] => one.clone(),
+        many => {
+            let packed = new_arr(many.to_vec());
+            with_host(|h| h.mark_multi_yield(&packed));
+            packed
         }
-        "each_with_object" => args[0].clone(),
-        "find" | "detect" => match args.first() {
-            Some(ifnone) if !matches!(ifnone, Value::Undef) => call_proc(ifnone, &[])?,
-            _ => Value::Undef,
-        },
-        "take_while" | "select" | "filter" | "reject" => new_arr(kept),
-        _ if BLOCK_RESULT_CONSUMERS.contains(&name) => new_arr(kept),
-        "find_index" => Value::Undef,
-        "include?" | "member?" | "any?" => Value::Bool(false),
-        "one?" => Value::Bool(hits == 1),
-        _ => Value::Bool(true),
-    })
+    };
+    let walk = WALKS.with(|w| w.borrow_mut().get_mut(&id).and_then(|e| e.0.take()));
+    let Some(mut walk) = walk else {
+        return Ok(Value::Undef);
+    };
+    walk.empty = args.is_empty();
+    let decided = walk.step(x);
+    if let Some(b) = &walk.block {
+        crate::host::defer_break(b);
+    }
+    let feed = std::mem::replace(&mut walk.feed, Value::Undef);
+    WALKS.with(|w| {
+        if let Some(e) = w.borrow_mut().get_mut(&id) {
+            e.0 = Some(walk);
+        }
+    });
+    if let Some(answer) = decided?.filter(|_| !has_pending_signal()) {
+        WALKS.with(|w| {
+            if let Some(e) = w.borrow_mut().get_mut(&id) {
+                e.1 = Some(answer);
+            }
+        });
+        crate::host::raise_break_out(id);
+    }
+    Ok(feed)
 }
 
 /// A block-based generator (`Enumerator.new { |y| ... }`). Terminal operations
@@ -21938,7 +22334,7 @@ fn dispatch_generator(
         // body evaluated to, NOT the enumerator —
         // `Enumerator.new { |y| y << 1; 42 }.each { }` is `42`.
         _ if is_stream_consumer(name, args, block.is_some()) => {
-            stream_consume(recv, Stream::generator(gblock), name, args, block.as_ref())
+            stream_consume(recv, Stream::generator(gblock)?, name, args, block.as_ref())
         }
         // `.lazy` keeps the generator as the pipeline source (see `lazy_pull`).
         "lazy" => Ok(with_host(|h| h.new_lazy(recv.clone(), vec![]))),
@@ -25804,7 +26200,11 @@ fn dispatch_proc(
         };
     }
     match name {
-        "call" | "()" | "[]" | "yield" => crate::host::call_proc_block(recv, args, block),
+        "call" | "()" | "[]" | "yield" => {
+            let r = crate::host::call_proc_block(recv, args, block);
+            crate::host::defer_break(recv);
+            r
+        }
         "arity" => Ok(Value::Int(with_host(|h| h.proc_arity(recv)).unwrap_or(0))),
         // `Proc#parameters(lambda: bool)` — the keyword overrides whether the
         // required positionals read as `:req` or `:opt`.
@@ -28170,17 +28570,6 @@ pub(crate) fn out_bytes(v: &Value) -> Vec<u8> {
     }
 }
 
-/// What `puts` writes for ONE argument — every `puts` (Kernel, IO, TCPSocket,
-/// StringIO) renders through here. An Array is flattened, one line per
-/// element, and writes nothing when empty (`puts []` is silent in MRI 4); an
-/// Array that holds itself renders the reentry as `[...]`. Anything else is its
-/// `to_s` plus a newline unless it already ends in one.
-fn puts_text(v: &Value, out: &mut String, seen: &mut Vec<u32>) {
-    let mut bytes = Vec::new();
-    puts_bytes(v, &mut bytes, seen);
-    out.push_str(&String::from_utf8_lossy(&bytes));
-}
-
 /// [`puts_text`] as the BYTES it writes, which a byte String needs.
 pub(crate) fn puts_bytes(v: &Value, out: &mut Vec<u8>, seen: &mut Vec<u32>) {
     if let Some(arr) = with_host(|h| h.as_array(v)) {
@@ -28204,24 +28593,6 @@ pub(crate) fn puts_bytes(v: &Value, out: &mut Vec<u8>, seen: &mut Vec<u32>) {
     if !s.ends_with(b"\n") {
         out.push(b'\n');
     }
-}
-
-thread_local! {
-    // SplitMix64 state behind `SecureRandom`'s draws (`rand` and `Random` use
-    // the MT19937 port in `crate::random`).
-    static RNG_STATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0x2545F4914F6CDD1D) };
-}
-
-/// Advance the thread-local SplitMix64 state and return the next 64-bit word.
-fn rng_next() -> u64 {
-    let z = RNG_STATE.with(|c| {
-        let z = c.get().wrapping_add(0x9E3779B97F4A7C15);
-        c.set(z);
-        z
-    });
-    let mut z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-    z ^ (z >> 31)
 }
 
 use crate::random::Gen;
@@ -28545,32 +28916,73 @@ fn digest_instance_method(
     name: &str,
     args: &[Value],
 ) -> Result<Option<Value>, String> {
-    let buf = || match with_host(|h| h.ivar_of(recv, "__buf")) {
-        Value::Undef => String::new(),
-        v => with_host(|h| h.as_str(&v)).unwrap_or_default(),
+    let buf = || with_host(|h| h.string_bytes(&h.ivar_of(recv, "__buf")));
+    let set = |bytes: Vec<u8>| {
+        with_host(|h| {
+            let s = h.new_byte_string(bytes, "ASCII-8BIT");
+            h.set_ivar_of(recv, "__buf", s);
+        })
+    };
+    // The one-argument forms digest that String, leaving the object alone.
+    let data = || match args.first() {
+        Some(a) => with_host(|h| h.string_bytes(a)),
+        None => buf(),
     };
     match name {
-        "<<" | "update" => {
-            let data = str_arg(args, 0);
-            let mut cur = buf();
-            cur.push_str(&data);
-            with_host(|h| {
-                let s = h.new_string(cur);
-                h.set_ivar_of(recv, "__buf", s);
-            });
+        "<<" | "update" | "file" => {
+            let more = match name {
+                "file" => {
+                    let read = dispatch_classref("File", "binread", args, None)?;
+                    with_host(|h| h.string_bytes(&read))
+                }
+                _ => with_host(|h| h.string_bytes(&args[0])),
+            };
+            let mut all = buf();
+            all.extend(more);
+            set(all);
             Ok(Some(recv.clone()))
         }
         "reset" => {
-            with_host(|h| {
-                let s = h.new_string(String::new());
-                h.set_ivar_of(recv, "__buf", s);
-            });
+            set(Vec::new());
             Ok(Some(recv.clone()))
         }
-        "hexdigest" | "to_s" => Ok(Some(new_str(hex_encode(&digest_of(cls, buf().as_bytes()))))),
-        "digest" => Ok(Some(bin_str(digest_of(cls, buf().as_bytes())))),
+        "hexdigest!" | "digest!" => {
+            let r = digest_instance_method(recv, cls, name.trim_end_matches('!'), &[])?;
+            set(Vec::new());
+            Ok(r)
+        }
+        "inspect" => Ok(Some(new_str(format!(
+            "#<{cls}: {}>",
+            hex_encode(&digest_of(cls, &buf()))
+        )))),
+        "==" => {
+            let hex = hex_encode(&digest_of(cls, &buf()));
+            let other = &args[0];
+            let same = if with_host(|h| h.class_of(other)).starts_with("Digest::") {
+                digest_instance_method(
+                    other,
+                    &with_host(|h| h.class_of(other).to_string()),
+                    "hexdigest",
+                    &[],
+                )?
+                .is_some_and(|o| with_host(|h| h.as_str(&o)) == Some(hex))
+            } else {
+                with_host(|h| h.as_str(other)) == Some(hex)
+            };
+            Ok(Some(Value::Bool(same)))
+        }
+        "digest_length" | "length" | "size" => {
+            Ok(Some(Value::Int(digest_of(cls, &[]).len() as i64)))
+        }
+        "block_length" => Ok(Some(Value::Int(match cls {
+            "Digest::SHA384" | "Digest::SHA512" => 128,
+            _ => 64,
+        }))),
+        "name" => Ok(Some(new_str(cls.to_string()))),
+        "hexdigest" | "to_s" => Ok(Some(new_str(hex_encode(&digest_of(cls, &data()))))),
+        "digest" => Ok(Some(bin_str(digest_of(cls, &data())))),
         "base64digest" => Ok(Some(new_str(base64_encode_bytes(
-            &digest_of(cls, buf().as_bytes()),
+            &digest_of(cls, &data()),
             B64_STD,
             true,
         )))),
@@ -28594,20 +29006,22 @@ fn random_method(recv: &Value, name: &str, args: &[Value]) -> Result<Option<Valu
 //
 // All dependency-free and MRI-faithful. Digest and Base64 are deterministic and
 // verified byte-for-byte against the reference `ruby`; SecureRandom draws from
-// the same thread-local SplitMix64 that backs `rand`, so its outputs are the
-// right shape/length/format but not cryptographically strong (documented).
+// the operating system.
 
-/// `n` pseudo-random bytes from the SplitMix64 PRNG (shared with `rand`).
-fn secure_random_bytes(n: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-        for b in rng_next().to_le_bytes() {
-            if out.len() < n {
-                out.push(b);
-            }
-        }
-    }
-    out
+/// `n` bytes from the operating system's random source.
+fn secure_random_bytes(n: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut out = vec![0; n];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut out))
+        .map_err(|e| raise_exc("RuntimeError", &format!("failed to get urandom: {e}")))?;
+    Ok(out)
+}
+
+/// A random `u64` from the same source.
+fn secure_random_u64() -> Result<u64, String> {
+    let b = secure_random_bytes(8)?;
+    Ok(u64::from_le_bytes(b.try_into().expect("eight bytes")))
 }
 
 const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -28816,111 +29230,32 @@ fn sha1_digest(msg: &[u8]) -> [u8; 20] {
     out
 }
 
-/// SHA-256 (FIPS 180-4), pure Rust, returns the 32-byte digest.
-fn sha256_digest(msg: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut data = msg.to_vec();
-    let bit_len = (msg.len() as u64).wrapping_mul(8);
-    data.push(0x80);
-    while data.len() % 64 != 56 {
-        data.push(0);
-    }
-    data.extend_from_slice(&bit_len.to_be_bytes());
-    for block in data.chunks(64) {
-        let mut w = [0u32; 64];
-        for (i, word) in w.iter_mut().take(16).enumerate() {
-            *word = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let mut v = h;
-        for i in 0..64 {
-            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
-            let t1 = v[7]
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-            let t2 = s0.wrapping_add(maj);
-            v[7] = v[6];
-            v[6] = v[5];
-            v[5] = v[4];
-            v[4] = v[3].wrapping_add(t1);
-            v[3] = v[2];
-            v[2] = v[1];
-            v[1] = v[0];
-            v[0] = t1.wrapping_add(t2);
-        }
-        for (hi, vi) in h.iter_mut().zip(v.iter()) {
-            *hi = hi.wrapping_add(*vi);
-        }
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
+/// The `Digest` algorithms, by class name.
+const DIGESTS: &[&str] = &[
+    "Digest::MD5",
+    "Digest::SHA1",
+    "Digest::SHA256",
+    "Digest::SHA384",
+    "Digest::SHA512",
+];
 
 /// The raw digest for a `Digest::<ALGO>` module reference.
 fn digest_of(algo: &str, data: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
     match algo {
         "Digest::MD5" => md5_digest(data).to_vec(),
         "Digest::SHA1" => sha1_digest(data).to_vec(),
-        _ => sha256_digest(data).to_vec(),
+        "Digest::SHA384" => sha2::Sha384::digest(data).to_vec(),
+        "Digest::SHA512" => sha2::Sha512::digest(data).to_vec(),
+        _ => sha2::Sha256::digest(data).to_vec(),
     }
 }
 
 /// Class-method dispatch for the dependency-free stdlib modules. Returns `None`
 /// when `cls` is not one of them (so normal class-ref dispatch continues).
-/// A binary String from raw bytes. rubylang strings are UTF-8 (no ASCII-8BIT
-/// representation), so map each byte to the same Unicode codepoint (Latin-1):
-/// this preserves every byte losslessly and round-trips through [`latin1_bytes`],
-/// so `Zlib.inflate(Zlib.deflate(x)) == x` holds within the process. (`bytesize`
-/// of the returned string over-counts bytes ≥ 128, a known cost of the UTF-8-only
-/// string model — real ASCII-8BIT support is a separate, larger change.)
+/// A binary (ASCII-8BIT) String of `bytes`.
 fn bin_str(bytes: Vec<u8>) -> Value {
-    let s: String = bytes.iter().map(|&b| b as char).collect();
-    with_host(|h| h.new_string(s))
-}
-
-/// Recover the raw bytes of a [`bin_str`]-encoded string: each char's codepoint
-/// (0..=255) is one byte. Non-Latin-1 chars are truncated to their low byte.
-fn latin1_bytes(v: &Value) -> Vec<u8> {
-    with_host(|h| h.as_str(v))
-        .unwrap_or_default()
-        .chars()
-        .map(|c| c as u32 as u8)
-        .collect()
+    with_host(|h| h.new_byte_string(bytes, "ASCII-8BIT"))
 }
 
 /// zlib-wrapped DEFLATE (`Zlib.deflate`). `level` is -1 (default) or 0..=9.
@@ -29006,24 +29341,26 @@ fn dispatch_stdlib_module(cls: &str, name: &str, args: &[Value]) -> Option<Resul
     match cls {
         // `Digest` namespace: `Digest::MD5` etc. resolve to the sub-module ref.
         "Digest" => match name {
-            "MD5" | "SHA1" | "SHA256" => {
+            "MD5" | "SHA1" | "SHA256" | "SHA384" | "SHA512" => {
                 Some(Ok(with_host(|h| h.class_ref(&format!("Digest::{name}")))))
             }
             "hexencode" => Some(Ok(new_str(hex_encode(&str_arg(0))))),
             _ => None,
         },
-        "Digest::MD5" | "Digest::SHA1" | "Digest::SHA256" => match name {
+        _ if DIGESTS.contains(&cls) => match name {
             // A streaming digest object (see `digest_instance_method`).
             "new" => Some(Ok(with_host(|h| {
                 let o = h.new_object(cls);
-                let s = h.new_string(String::new());
+                let s = h.new_byte_string(Vec::new(), "ASCII-8BIT");
                 h.set_ivar_of(&o, "__buf", s);
                 o
             }))),
+            "file" => Some(
+                dispatch_classref(cls, "new", &[], None)
+                    .and_then(|d| dispatch(&d, "file", args, None)),
+            ),
             "hexdigest" => Some(Ok(new_str(hex_encode(&digest_of(cls, &str_arg(0)))))),
-            "digest" => Some(Ok(new_str(
-                String::from_utf8_lossy(&digest_of(cls, &str_arg(0))).into_owned(),
-            ))),
+            "digest" => Some(Ok(bin_str(digest_of(cls, &str_arg(0))))),
             "base64digest" => Some(Ok(new_str(base64_encode_bytes(
                 &digest_of(cls, &str_arg(0)),
                 B64_STD,
@@ -29042,15 +29379,15 @@ fn dispatch_stdlib_module(cls: &str, name: &str, args: &[Value]) -> Option<Resul
                     Some(zlib_deflate(&str_arg(0), level).map(bin_str))
                 }
                 ("Zlib" | "Zlib::Inflate", "inflate") => {
-                    // Input is compressed binary (a `bin_str` from deflate).
-                    let out = zlib_inflate(&latin1_bytes(args.first().unwrap_or(&Value::Undef)));
+                    // Input is compressed binary.
+                    let out = zlib_inflate(&str_arg(0));
                     Some(out.map(|b| {
                         with_host(|h| h.new_string(String::from_utf8_lossy(&b).into_owned()))
                     }))
                 }
                 ("Zlib", "gzip") => Some(gzip_compress(&str_arg(0)).map(bin_str)),
                 ("Zlib", "gunzip") => {
-                    let out = gzip_decompress(&latin1_bytes(args.first().unwrap_or(&Value::Undef)));
+                    let out = gzip_decompress(&str_arg(0));
                     Some(out.map(|b| {
                         with_host(|h| h.new_string(String::from_utf8_lossy(&b).into_owned()))
                     }))
@@ -29152,7 +29489,7 @@ fn dispatch_stdlib_module(cls: &str, name: &str, args: &[Value]) -> Option<Resul
     }
 }
 
-/// `SecureRandom.*` — shape-faithful, drawn from the shared SplitMix64 PRNG.
+/// `SecureRandom.*` — drawn from the operating system's random source.
 fn dispatch_secure_random(name: &str, args: &[Value]) -> Result<Value, String> {
     let n = |dflt: usize| {
         args.first()
@@ -29160,22 +29497,20 @@ fn dispatch_secure_random(name: &str, args: &[Value]) -> Result<Value, String> {
             .unwrap_or(dflt)
     };
     match name {
-        "hex" => Ok(new_str(hex_encode(&secure_random_bytes(n(16))))),
-        "bytes" => Ok(new_str(
-            String::from_utf8_lossy(&secure_random_bytes(n(16))).into_owned(),
-        )),
+        "hex" => Ok(new_str(hex_encode(&secure_random_bytes(n(16))?))),
+        "bytes" | "random_bytes" => Ok(bin_str(secure_random_bytes(n(16))?)),
         "base64" => Ok(new_str(base64_encode_bytes(
-            &secure_random_bytes(n(16)),
+            &secure_random_bytes(n(16))?,
             B64_STD,
             true,
         ))),
         "urlsafe_base64" => Ok(new_str(base64_encode_bytes(
-            &secure_random_bytes(n(16)),
+            &secure_random_bytes(n(16))?,
             B64_URL,
             false,
         ))),
         "uuid" => {
-            let mut b = secure_random_bytes(16);
+            let mut b = secure_random_bytes(16)?;
             b[6] = (b[6] & 0x0f) | 0x40; // version 4
             b[8] = (b[8] & 0x3f) | 0x80; // variant 10
             let h = hex_encode(&b);
@@ -29191,17 +29526,31 @@ fn dispatch_secure_random(name: &str, args: &[Value]) -> Result<Value, String> {
         "alphanumeric" => {
             const CH: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
             let len = n(16);
-            let s: String = (0..len)
-                .map(|_| CH[(rng_next() % 62) as usize] as char)
-                .collect();
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                s.push(CH[(secure_random_u64()? % 62) as usize] as char);
+            }
             Ok(new_str(s))
         }
-        "random_number" => {
-            let z = rng_next();
+        "random_number" | "rand" => {
+            let z = secure_random_u64()?;
             let unit = (z >> 11) as f64 / (1u64 << 53) as f64;
             match args.first() {
                 Some(Value::Int(m)) if *m > 0 => Ok(Value::Int((z % (*m as u64)) as i64)),
                 Some(Value::Float(f)) if *f > 0.0 => Ok(Value::Float(unit * f)),
+                Some(r) if with_host(|h| h.class_of(r) == "Range") => {
+                    let all = (
+                        dispatch(r, "min", &[], None)?,
+                        dispatch(r, "max", &[], None)?,
+                    );
+                    match all {
+                        (Value::Int(lo), Value::Int(hi)) => {
+                            let span = (hi - lo) as u64 + 1;
+                            Ok(Value::Int(lo + (z % span) as i64))
+                        }
+                        _ => Err(raise_exc("ArgumentError", "invalid argument")),
+                    }
+                }
                 _ => Ok(Value::Float(unit)),
             }
         }
@@ -29278,6 +29627,24 @@ fn openstruct_method(
                 }
             }
             Ok(Some(recv.clone()))
+        }
+        "delete_field" => {
+            let field = name_of(&args[0]);
+            if !with_host(|h| h.ivar_names(recv))
+                .iter()
+                .any(|n| n.trim_start_matches('@') == field)
+            {
+                return match block {
+                    Some(b) => call_proc(&b, &[]).map(Some),
+                    None => Err(raise_exc(
+                        "NameError",
+                        &format!("no field '{field}' in {}", with_host(|h| h.inspect(recv))),
+                    )),
+                };
+            }
+            Ok(Some(
+                with_host(|h| h.remove_ivar_of(recv, &field)).unwrap_or(Value::Undef),
+            ))
         }
         "members" => Ok(Some(new_arr(
             pairs()
@@ -31436,19 +31803,14 @@ pub(crate) fn embedded_stdlib(name: &str) -> Option<&'static str> {
         "uri" | "uri/common" | "uri/generic" | "uri/rfc2396_parser" | "uri/rfc3986_parser"
         | "uri/http" | "uri/https" | "uri/ftp" | "uri/file" | "uri/ws" | "uri/wss" | "uri/ldap"
         | "uri/mailto" => Some(include_str!("../stdlib/uri.rb")),
-        "forwardable" => Some(include_str!("../stdlib/forwardable.rb")),
-        "delegate" => Some(include_str!("../stdlib/delegate.rb")),
-        "logger" => Some(include_str!("../stdlib/logger.rb")),
+        "digest" => Some(include_str!("../stdlib/digest.rb")),
+        "digest/md5" | "digest/sha1" | "digest/sha2" => Some("require 'digest'\n"),
         "ipaddr" => Some(include_str!("../stdlib/ipaddr.rb")),
         "strscan" => Some(include_str!("../stdlib/strscan.rb")),
         "rubygems/version" => Some(include_str!("../stdlib/rubygems_version.rb")),
-        "csv" => Some(include_str!("../stdlib/csv.rb")),
-        "optparse" => Some(include_str!("../stdlib/optparse.rb")),
-        "open3" => Some(include_str!("../stdlib/ruby/open3.rb")),
         "yaml" | "psych" => Some(include_str!("../stdlib/yaml.rb")),
         "openssl" => Some(include_str!("../stdlib/openssl.rb")),
         "pathname" => Some(include_str!("../stdlib/pathname.rb")),
-        "singleton" => Some(include_str!("../stdlib/singleton.rb")),
         // A skeleton Nokogiri so rails-html-sanitizer/Loofah load (the real gem
         // is a native C extension). Intercepting the top `nokogiri` name keeps
         // the gem's own `require "nokogiri/nokogiri"` (the missing .so) from ever
@@ -31458,8 +31820,69 @@ pub(crate) fn embedded_stdlib(name: &str) -> Option<&'static str> {
         // app's config/boot.rb) and `Bundler.require`. Gem resolution is via
         // GEM_PATH, so bundler's load-path pinning is a no-op here.
         "bundler" | "bundler/setup" => Some(include_str!("../stdlib/bundler.rb")),
-        _ => None,
+        _ => reference_stdlib(n),
     }
+}
+
+/// The reference's own pure-Ruby libraries, bundled under `stdlib/ruby`, keyed
+/// by `require` name.
+fn reference_stdlib(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "abbrev" => include_str!("../stdlib/ruby/abbrev.rb"),
+        "benchmark" => include_str!("../stdlib/ruby/benchmark.rb"),
+        "csv" => include_str!("../stdlib/ruby/csv.rb"),
+        "csv/core_ext/array" => include_str!("../stdlib/ruby/csv/core_ext/array.rb"),
+        "csv/core_ext/string" => include_str!("../stdlib/ruby/csv/core_ext/string.rb"),
+        "csv/fields_converter" => include_str!("../stdlib/ruby/csv/fields_converter.rb"),
+        "csv/input_record_separator" => {
+            include_str!("../stdlib/ruby/csv/input_record_separator.rb")
+        }
+        "csv/parser" => include_str!("../stdlib/ruby/csv/parser.rb"),
+        "csv/row" => include_str!("../stdlib/ruby/csv/row.rb"),
+        "csv/table" => include_str!("../stdlib/ruby/csv/table.rb"),
+        "csv/version" => include_str!("../stdlib/ruby/csv/version.rb"),
+        "csv/writer" => include_str!("../stdlib/ruby/csv/writer.rb"),
+        "delegate" => include_str!("../stdlib/delegate.rb"),
+        "English" => include_str!("../stdlib/ruby/English.rb"),
+        "fileutils" => include_str!("../stdlib/ruby/fileutils.rb"),
+        "find" => include_str!("../stdlib/ruby/find.rb"),
+        "forwardable" => include_str!("../stdlib/ruby/forwardable.rb"),
+        "forwardable/impl" => include_str!("../stdlib/ruby/forwardable/impl.rb"),
+        "getoptlong" => include_str!("../stdlib/ruby/getoptlong.rb"),
+        "logger" => include_str!("../stdlib/ruby/logger.rb"),
+        "logger/errors" => include_str!("../stdlib/ruby/logger/errors.rb"),
+        "logger/formatter" => include_str!("../stdlib/ruby/logger/formatter.rb"),
+        "logger/log_device" => include_str!("../stdlib/ruby/logger/log_device.rb"),
+        "logger/period" => include_str!("../stdlib/ruby/logger/period.rb"),
+        "logger/severity" => include_str!("../stdlib/ruby/logger/severity.rb"),
+        "logger/version" => include_str!("../stdlib/ruby/logger/version.rb"),
+        "matrix" => include_str!("../stdlib/ruby/matrix.rb"),
+        "matrix/eigenvalue_decomposition" => {
+            include_str!("../stdlib/ruby/matrix/eigenvalue_decomposition.rb")
+        }
+        "matrix/lup_decomposition" => include_str!("../stdlib/ruby/matrix/lup_decomposition.rb"),
+        "matrix/version" => include_str!("../stdlib/ruby/matrix/version.rb"),
+        "observer" => include_str!("../stdlib/ruby/observer.rb"),
+        "open3" => include_str!("../stdlib/ruby/open3.rb"),
+        "open3/version" => include_str!("../stdlib/ruby/open3/version.rb"),
+        "optparse" => include_str!("../stdlib/ruby/optparse.rb"),
+        "optparse/ac" => include_str!("../stdlib/ruby/optparse/ac.rb"),
+        "optparse/date" => include_str!("../stdlib/ruby/optparse/date.rb"),
+        "optparse/kwargs" => include_str!("../stdlib/ruby/optparse/kwargs.rb"),
+        "optparse/shellwords" => include_str!("../stdlib/ruby/optparse/shellwords.rb"),
+        "optparse/time" => include_str!("../stdlib/ruby/optparse/time.rb"),
+        "optparse/uri" => include_str!("../stdlib/ruby/optparse/uri.rb"),
+        "optparse/version" => include_str!("../stdlib/ruby/optparse/version.rb"),
+        "prime" => include_str!("../stdlib/ruby/prime.rb"),
+        "pstore" => include_str!("../stdlib/ruby/pstore.rb"),
+        "shellwords" => include_str!("../stdlib/ruby/shellwords.rb"),
+        "singleton" => include_str!("../stdlib/ruby/singleton.rb"),
+        "tempfile" => include_str!("../stdlib/ruby/tempfile.rb"),
+        "tmpdir" => include_str!("../stdlib/ruby/tmpdir.rb"),
+        "tsort" => include_str!("../stdlib/ruby/tsort.rb"),
+        "weakref" => include_str!("../stdlib/ruby/weakref.rb"),
+        _ => return None,
+    })
 }
 
 pub(crate) fn is_builtin_lib(name: &str) -> bool {
@@ -31471,21 +31894,13 @@ pub(crate) fn is_builtin_lib(name: &str) -> bool {
             | "date"
             | "time"
             | "securerandom"
-            | "digest"
-            | "digest/md5"
-            | "digest/sha1"
-            | "digest/sha2"
             | "base64"
             | "bigdecimal"
             | "bigdecimal/util"
             | "pp"
             | "prettyprint"
             | "ostruct"
-            | "benchmark"
             | "stringio"
-            | "fileutils"
-            | "tmpdir"
-            | "tempfile"
             // `uri`, `csv`, `yaml`, `optparse` are real pure-Ruby libs bundled via
             // `embedded_stdlib`, not no-op names — kept out of this list on purpose.
             | "cgi"
@@ -31496,7 +31911,6 @@ pub(crate) fn is_builtin_lib(name: &str) -> bool {
             | "etc"
             | "socket"
             | "io/console"
-            | "abbrev"
             | "sqlite3"
             | "fiddle"
             // Core libs that are no-ops in modern Ruby (their classes are built
@@ -31506,8 +31920,6 @@ pub(crate) fn is_builtin_lib(name: &str) -> bool {
             | "zlib"
             | "monitor"
             | "mutex_m"
-            | "weakref"
-            | "English"
             | "did_you_mean"
             | "rbconfig"
             | "ripper"
@@ -31664,10 +32076,11 @@ fn do_require(args: &[Value], mode: ReqMode) -> Result<Value, String> {
             // has no path on disk, and the prelude loads one (`rubygems/version`)
             // before user code runs — a synthetic entry there would make a script
             // that counts its own requires see one it never made.
-            if with_host(|h| h.embedded_stdlib_loaded(&raw)) {
+            let name = raw.strip_suffix(".rb").unwrap_or(&raw);
+            if with_host(|h| h.embedded_stdlib_loaded(name)) {
                 return Ok(Value::Bool(false));
             }
-            with_host(|h| h.mark_embedded_stdlib_loaded(&raw));
+            with_host(|h| h.mark_embedded_stdlib_loaded(name));
             let prog = crate::compile(src).map_err(|e| raise_exc("SyntaxError", &e))?;
             let main = crate::load_merged(prog);
             crate::host::run_required_main(main)?;
@@ -32961,257 +33374,6 @@ fn unpack_bytes_from(
         }
     }
     Ok(out)
-}
-
-// ---- StringIO ------------------------------------------------------------
-//
-// `require "stringio"` is a no-op (the class is builtin). A StringIO is a plain
-// object of class `StringIO` whose `buf` ivar holds the accumulated String and
-// whose `pos` ivar is the read cursor (a byte offset). Writes append to `buf`
-// (the common output/log-sink and input-buffer patterns only ever append or
-// read); `read`/`gets` advance `pos`.
-
-/// The current buffer string and read cursor of a StringIO receiver.
-fn stringio_state(recv: &Value) -> (String, usize) {
-    with_host(|h| {
-        let buf = match h.ivar_of(recv, "buf") {
-            Value::Undef => String::new(),
-            v => h.as_str(&v).unwrap_or_default(),
-        };
-        let pos = match h.ivar_of(recv, "pos") {
-            Value::Int(n) => n.max(0) as usize,
-            _ => 0,
-        };
-        (buf, pos)
-    })
-}
-
-fn stringio_set_buf(recv: &Value, buf: String) {
-    with_host(|h| {
-        let sv = h.new_string(buf);
-        h.set_ivar_of(recv, "buf", sv);
-    });
-}
-
-fn stringio_set_pos(recv: &Value, pos: usize) {
-    with_host(|h| h.set_ivar_of(recv, "pos", Value::Int(pos as i64)));
-}
-
-/// The lines remaining from the read cursor to EOF, each keeping its trailing
-/// `\n` (MRI line semantics). Does not move the cursor — callers that consume
-/// (`readlines`) advance it themselves.
-fn stringio_rest_lines(recv: &Value) -> Vec<Value> {
-    let (buf, pos) = stringio_state(recv);
-    let rest = String::from_utf8_lossy(&buf.as_bytes()[pos.min(buf.len())..]).into_owned();
-    split_lines(&rest).into_iter().map(new_str).collect()
-}
-
-/// Write `s` at the cursor, as MRI's `strio_write` does: it OVERWRITES the
-/// bytes already there (`StringIO.new("hello").write("J")` leaves `"Jello"`),
-/// extends past the end, and leaves the cursor after what it wrote. In append
-/// mode (`StringIO.new(s, "a")`) every write goes to the end.
-fn stringio_write(recv: &Value, s: &str) {
-    let (buf, pos) = stringio_state(recv);
-    let append = with_host(|h| h.truthy(&h.ivar_of(recv, "append")));
-    let mut bytes = buf.into_bytes();
-    let at = if append { bytes.len() } else { pos };
-    if at > bytes.len() {
-        bytes.resize(at, 0);
-    }
-    let end = (at + s.len()).min(bytes.len());
-    bytes.splice(at..end, s.bytes());
-    stringio_set_buf(recv, String::from_utf8_lossy(&bytes).into_owned());
-    stringio_set_pos(recv, at + s.len());
-}
-
-fn stringio_method(
-    recv: &Value,
-    name: &str,
-    args: &[Value],
-    block: Option<Value>,
-) -> Result<Value, String> {
-    match name {
-        // The internal buffer String (the accumulated content).
-        "string" => Ok(with_host(|h| h.ivar_of(recv, "buf"))),
-        // `string=` replaces the buffer and rewinds.
-        "string=" => {
-            let s = args.first().map(arg_str).unwrap_or_default();
-            stringio_set_buf(recv, s);
-            stringio_set_pos(recv, 0);
-            Ok(args.first().cloned().unwrap_or(Value::Undef))
-        }
-        // `write` returns the byte count written, `<<` self, `print` nil.
-        "write" | "<<" | "print" => {
-            let mut written = 0usize;
-            for a in args {
-                let s = with_host(|h| h.to_s(a));
-                written += s.len();
-                stringio_write(recv, &s);
-            }
-            match name {
-                "<<" => Ok(recv.clone()),
-                "print" => Ok(Value::Undef),
-                _ => Ok(Value::Int(written as i64)),
-            }
-        }
-        // `printf(fmt, *args)` writes `format(fmt, *args)`.
-        "printf" => {
-            let s = kernel("format", args, None)?;
-            stringio_write(recv, &arg_str(&s));
-            Ok(Value::Undef)
-        }
-        // `putc` writes one character: an Integer's low byte, else the
-        // String's first character. It answers its argument.
-        "putc" => {
-            let a = args.first().cloned().unwrap_or(Value::Undef);
-            let s = match a {
-                Value::Int(n) => ((n & 0xff) as u8 as char).to_string(),
-                _ => arg_str(&a)
-                    .chars()
-                    .next()
-                    .map(String::from)
-                    .unwrap_or_default(),
-            };
-            stringio_write(recv, &s);
-            Ok(a)
-        }
-        // `puts` writes each argument followed by a newline (unless it already
-        // ends in one); no arguments writes a bare newline.
-        "puts" => {
-            let mut text = String::new();
-            if args.is_empty() {
-                text.push('\n');
-            } else {
-                for a in args {
-                    puts_text(a, &mut text, &mut Vec::new());
-                }
-            }
-            stringio_write(recv, &text);
-            Ok(Value::Undef)
-        }
-        // `readline` is `gets` that raises at end of file.
-        "readline" => match stringio_method(recv, "gets", args, None)? {
-            Value::Undef => Err(raise_exc("EOFError", "end of file reached")),
-            line => Ok(line),
-        },
-        // `each_char` — the remaining characters.
-        "each_char" | "chars" => {
-            let (buf, pos) = stringio_state(recv);
-            let rest = String::from_utf8_lossy(&buf.as_bytes()[pos.min(buf.len())..]).into_owned();
-            let chars: Vec<Value> = rest.chars().map(|c| new_str(c.to_string())).collect();
-            stringio_set_pos(recv, buf.len());
-            match block {
-                Some(b) => {
-                    for c in chars {
-                        call_proc(&b, &[c])?;
-                    }
-                    Ok(recv.clone())
-                }
-                None => Ok(with_host(|h| h.new_enumerator(chars, "each_char"))),
-            }
-        }
-        "close" => {
-            with_host(|h| h.set_ivar_of(recv, "closed", Value::Bool(true)));
-            Ok(Value::Undef)
-        }
-        "closed?" => Ok(Value::Bool(with_host(|h| {
-            h.truthy(&h.ivar_of(recv, "closed"))
-        }))),
-        // `read([len])` — from the cursor. No arg reads the rest (as `""` at EOF);
-        // a length reads that many bytes and returns nil once past the end.
-        "read" => {
-            let (buf, pos) = stringio_state(recv);
-            let bytes = buf.as_bytes();
-            match args.first() {
-                None => {
-                    let out = String::from_utf8_lossy(&bytes[pos.min(bytes.len())..]).into_owned();
-                    stringio_set_pos(recv, bytes.len());
-                    Ok(new_str(out))
-                }
-                Some(a) => {
-                    let len = as_i(a).max(0) as usize;
-                    if pos >= bytes.len() && len > 0 {
-                        return Ok(Value::Undef);
-                    }
-                    let end = (pos + len).min(bytes.len());
-                    let out = String::from_utf8_lossy(&bytes[pos..end]).into_owned();
-                    stringio_set_pos(recv, end);
-                    Ok(new_str(out))
-                }
-            }
-        }
-        // `gets` — the next line (through and including the `\n`), nil at EOF.
-        "gets" => {
-            let (buf, pos) = stringio_state(recv);
-            let bytes = buf.as_bytes();
-            if pos >= bytes.len() {
-                return Ok(Value::Undef);
-            }
-            let nl = bytes[pos..].iter().position(|&b| b == b'\n');
-            let end = match nl {
-                Some(i) => pos + i + 1,
-                None => bytes.len(),
-            };
-            let out = String::from_utf8_lossy(&bytes[pos..end]).into_owned();
-            stringio_set_pos(recv, end);
-            Ok(new_str(out))
-        }
-        // `each_line` / `each` — with a block, yield each remaining line (through
-        // its `\n`) and return self; without one, an Enumerator over those lines.
-        "each_line" | "each" => {
-            let Some(b) = &block else {
-                return Ok(with_host(|h| {
-                    h.new_enumerator(stringio_rest_lines(recv), "each")
-                }));
-            };
-            loop {
-                let line = stringio_method(recv, "gets", &[], None)?;
-                if matches!(line, Value::Undef) {
-                    break;
-                }
-                call_proc(b, &[line])?;
-            }
-            Ok(recv.clone())
-        }
-        // `readlines` / `to_a` — all remaining lines as an Array; consumes to EOF.
-        "readlines" | "to_a" => {
-            let lines = stringio_rest_lines(recv);
-            let (buf, _) = stringio_state(recv);
-            stringio_set_pos(recv, buf.len());
-            Ok(new_arr(lines))
-        }
-        // `getc` — the next single character, advancing the cursor; nil at EOF.
-        "getc" => {
-            let (buf, pos) = stringio_state(recv);
-            let bytes = buf.as_bytes();
-            let rest = String::from_utf8_lossy(&bytes[pos.min(bytes.len())..]);
-            match rest.chars().next() {
-                None => Ok(Value::Undef),
-                Some(ch) => {
-                    stringio_set_pos(recv, pos + ch.len_utf8());
-                    Ok(new_str(ch.to_string()))
-                }
-            }
-        }
-        "rewind" => {
-            stringio_set_pos(recv, 0);
-            Ok(Value::Int(0))
-        }
-        "pos" | "tell" => Ok(Value::Int(stringio_state(recv).1 as i64)),
-        "pos=" | "seek" => {
-            let p = as_i(&args[0]).max(0) as usize;
-            stringio_set_pos(recv, p);
-            Ok(Value::Int(p as i64))
-        }
-        "eof?" | "eof" => {
-            let (buf, pos) = stringio_state(recv);
-            Ok(Value::Bool(pos >= buf.len()))
-        }
-        "size" | "length" => Ok(Value::Int(stringio_state(recv).0.len() as i64)),
-        "rewind!" | "flush" | "fsync" => Ok(Value::Undef),
-        "to_s" => Ok(with_host(|h| h.ivar_of(recv, "buf"))),
-        _ => Err(no_method_error(recv, name)),
-    }
 }
 
 /// An exception raised by the runtime itself (`Integer("z")`, a failed

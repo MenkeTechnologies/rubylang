@@ -6390,6 +6390,13 @@ pub fn lookup(owner: &str, method: &str) -> Option<(&'static str, i16, &'static 
         })
 }
 
+/// Whether the table lists the singleton methods of class `name`.
+pub fn lists_singleton(name: &str) -> bool {
+    let owner = format!("#<Class:{name}>");
+    let at = BUILTIN_METHODS.partition_point(|(o, ..)| *o < owner.as_str());
+    BUILTIN_METHODS.get(at).is_some_and(|(o, ..)| *o == owner)
+}
+
 /// The reference ancestor chain of built-in class `name`, or `None` when it is
 /// not a built-in.
 pub fn ancestry(name: &str) -> Option<&'static [&'static str]> {

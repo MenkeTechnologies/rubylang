@@ -508,7 +508,8 @@ fn slot_scan_expr(
             if let Expr::Var(VarKind::Local, _) = &**inner {
                 *disq = true;
             }
-            slot_scan_expr(inner, caps, disq, in_closure);
+            // A receiver that is itself a call runs in a chunk of its own.
+            slot_scan_expr(inner, caps, disq, true);
         }
         Expr::Super { args, block } => {
             if let Some(a) = args {
@@ -921,7 +922,7 @@ pub fn compile(stmts: &[Stmt], debug: bool) -> Result<Program, String> {
 /// start at 0 and alias the first file's already-loaded procs/begins, so the
 /// wrong block/begin body would run at dispatch time. Proc ids appear as the
 /// `Op::LoadInt` immediately before a `CallBuiltin(MKPROC|MKLAMBDA, 1)`, begin
-/// ids as the `LoadInt` before `CallBuiltin(BEGIN, 1)`; a `BeginDef`'s
+/// ids as the `LoadInt` before `CallBuiltin(BEGIN|BEGIN_IN_LOOP, 1)`; a `BeginDef`'s
 /// `body`/`ensure`/rescue-`body` fields hold proc ids directly (not in a chunk).
 pub fn rebase_program(prog: &mut Program, proc_off: usize, begin_off: usize) {
     if proc_off == 0 && begin_off == 0 {
@@ -967,7 +968,7 @@ fn rebase_chunk(chunk: &mut Chunk, proc_off: usize, begin_off: usize) {
         if let Op::CallBuiltin(id, 1) = chunk.ops[i] {
             let off = if id == ops::MKPROC || id == ops::MKLAMBDA {
                 proc_off
-            } else if id == ops::BEGIN {
+            } else if id == ops::BEGIN || id == ops::BEGIN_IN_LOOP {
                 begin_off
             } else {
                 continue;
@@ -1725,7 +1726,8 @@ impl Compiler {
             Expr::Module { name, body } => self.compile_class(b, name, &None, body, true)?,
             // `class << recv … end` outside a class body. Each inner `def`
             // becomes a singleton method of `recv` (or the current `self` for
-            // `class << self`), registered at runtime. Evaluates to nil.
+            // `class << self`), registered at runtime. Evaluates to its
+            // last expression.
             Expr::SingletonClass { recv, body } => {
                 let mut nondefs: Vec<Stmt> = Vec::new();
                 for s in body {
@@ -1774,9 +1776,19 @@ impl Compiler {
                         }),
                     };
                     self.compile_expr(b, &call)?;
+                    if !matches!(body.last().map(|s| &s.expr), Some(Expr::Def { .. })) {
+                        return Ok(());
+                    }
                     b.emit(Op::Pop, 0);
                 }
-                b.emit(Op::LoadUndef, 0);
+                match body.last().map(|s| &s.expr) {
+                    Some(Expr::Def { name, .. }) => {
+                        self.compile_expr(b, &Expr::Symbol(name.clone()))?;
+                    }
+                    _ => {
+                        b.emit(Op::LoadUndef, 0);
+                    }
+                }
             }
             Expr::SelfExpr => {
                 b.emit(Op::CallBuiltin(ops::GETSELF, 0), 0);
@@ -1816,6 +1828,10 @@ impl Compiler {
                     b.emit(Op::LoadUndef, 0); // leave a value (dead if jump taken)
                 }
             }
+            Expr::Yield(args) if args.iter().any(|a| matches!(a, Expr::Splat(_))) => {
+                self.compile_spread(b, args)?;
+                b.emit(Op::CallBuiltin(ops::YIELD_ARR, 1), self.cur_line);
+            }
             Expr::Yield(args) => {
                 for a in args {
                     self.compile_expr(b, a)?;
@@ -1849,6 +1865,16 @@ impl Compiler {
                     }
                 };
                 match (args, has_block) {
+                    // `super(*args)`, with or without a new block.
+                    (Some(args), _) if args.iter().any(|a| matches!(a, Expr::Splat(_))) => {
+                        self.compile_spread(b, args)?;
+                        if has_block {
+                            emit_block(self, b)?;
+                            b.emit(Op::CallBuiltin(ops::SUPER_ARR_BLK, 2), self.cur_line);
+                        } else {
+                            b.emit(Op::CallBuiltin(ops::SUPER_ARR, 1), self.cur_line);
+                        }
+                    }
                     // `super(args)` — explicit args, forward the current block.
                     (Some(args), false) => {
                         for a in args {
@@ -3089,11 +3115,7 @@ impl Compiler {
         let mut vis_mode = Visibility::Public;
         let mut visibility: indexmap::IndexMap<String, Visibility> = indexmap::IndexMap::new();
         let record_vis = |name: &str, vis: Visibility, map: &mut indexmap::IndexMap<_, _>| {
-            if vis == Visibility::Public {
-                map.shift_remove(name);
-            } else {
-                map.insert(name.to_string(), vis);
-            }
+            map.insert(name.to_string(), vis);
         };
         // The methods compiled into the ClassDef that a statement of the body
         // announces: each goes live at that statement (`install_body_defs`).
@@ -3242,6 +3264,9 @@ impl Compiler {
                         };
                         record_vis(s, vis, &mut visibility);
                     }
+                    // Run it in place as well: the class may be one a `require`
+                    // defined after this ClassDef was registered.
+                    init_body.push(stmt.clone());
                 }
                 // Bare `module_function` (parses as a local read) turns on the mode.
                 // Also emit it to the runtime body so the module is flagged for the
@@ -3639,16 +3664,30 @@ impl Compiler {
             let rid = self.compile_proc_body(&r.body, &[], None)?;
             // A `rescue *expr` splat compiles to a zero-arg proc returning the
             // class (or array of classes) to match at runtime.
-            let splat = match &r.splat {
-                Some(e) => Some(self.compile_proc_body(
-                    std::slice::from_ref(&Stmt::from(e.clone())),
-                    &[],
-                    None,
-                )?),
-                None => None,
+            // So does a constant whose meaning depends on where it is read: one
+            // the program defines, or any inside a namespace, which may have an
+            // exception of that name itself.
+            let fixed =
+                |c: &String| self.nesting.is_empty() && crate::host::is_builtin_exception_name(c);
+            let (classes, read): (Vec<String>, Vec<String>) =
+                r.classes.iter().cloned().partition(fixed);
+            let mut runtime: Vec<Expr> = read
+                .into_iter()
+                .map(|c| Expr::Var(VarKind::Const, c))
+                .collect();
+            match &r.splat {
+                Some(Expr::Array(items)) => runtime.extend(items.iter().cloned()),
+                Some(e) => runtime.push(Expr::Splat(Box::new(e.clone()))),
+                None => {}
+            }
+            let splat = if runtime.is_empty() {
+                None
+            } else {
+                let list = Stmt::from(Expr::Array(runtime));
+                Some(self.compile_proc_body(&[list], &[], None)?)
             };
             rdefs.push(RescueDef {
-                classes: r.classes.clone(),
+                classes,
                 splat,
                 body: rid,
             });
@@ -3766,11 +3805,79 @@ impl Compiler {
         b.emit(Op::LoadConst(idx), 0);
     }
 
+    /// Emit a `defined?` check of each of `exprs`. A failing one jumps to the
+    /// returned exits with its nil on the stack.
+    fn compile_all_defined(
+        &mut self,
+        b: &mut ChunkBuilder,
+        exprs: &[&Expr],
+    ) -> Result<Vec<usize>, String> {
+        let mut exits = Vec::new();
+        for e in exprs {
+            let e = match e {
+                Expr::Splat(x) | Expr::BlockPass(x) => x,
+                _ => *e,
+            };
+            // A literal's or variable's own answer; the hash of `f(k: v)` is not
+            // looked into.
+            if matches!(e, Expr::KwArgs(_)) {
+                continue;
+            }
+            self.compile_defined(b, e)?;
+            b.emit(Op::Dup, 0);
+            b.emit(Op::RubyTruthy, 0);
+            exits.push(b.emit(Op::JumpIfFalse(0), 0));
+            b.emit(Op::Pop, 0);
+        }
+        Ok(exits)
+    }
+
+    /// `defined?(recv.name(args))`.
+    fn compile_defined_call(
+        &mut self,
+        b: &mut ChunkBuilder,
+        recv: Option<&Expr>,
+        name: &str,
+        args: &[&Expr],
+    ) -> Result<(), String> {
+        let mut operands: Vec<&Expr> = recv.into_iter().collect();
+        operands.extend(args);
+        let exits = self.compile_all_defined(b, &operands)?;
+        match recv {
+            // A call may raise, which makes the whole undefined: it runs guarded
+            // and hands its value over in an Array.
+            Some(r @ Expr::Call { .. }) => {
+                let guarded: Stmt = Expr::Array(vec![r.clone()]).into();
+                let rescue = Rescue {
+                    classes: vec!["Exception".to_string()],
+                    splat: None,
+                    body: vec![Expr::Nil.into()],
+                };
+                self.compile_begin(b, &[guarded], &[rescue], &None)?;
+                self.kstr(b, name);
+                b.emit(Op::LoadTrue, 0);
+                b.emit(Op::CallBuiltin(ops::DEFINED_CALL, 3), self.cur_line);
+            }
+            Some(r) => {
+                self.compile_expr(b, r)?;
+                self.kstr(b, name);
+                b.emit(Op::CallBuiltin(ops::DEFINED_CALL, 2), self.cur_line);
+            }
+
+            None => {
+                self.kstr(b, "func");
+                self.kstr(b, name);
+                b.emit(Op::CallBuiltin(ops::DEFINED_DESC, 2), 0);
+            }
+        }
+        patch_undefined(b, exits);
+        Ok(())
+    }
+
     /// Lower `defined?(operand)`. Literals map to a fixed description; a variable
-    /// or bare name defers to the `DEFINED_DESC` runtime check (which returns
-    /// `nil` when the thing is not defined); other shapes get a static
-    /// classification (`"method"`/`"assignment"`/`"expression"`). The operand is
-    /// never evaluated.
+    /// or bare name defers to the `DEFINED_DESC` runtime check (nil when the
+    /// thing is not defined); a call evaluates its receiver, once that is known
+    /// to be defined, and asks it for the method. Nothing else is evaluated.
     fn compile_defined(&mut self, b: &mut ChunkBuilder, operand: &Expr) -> Result<(), String> {
         // Push a fixed heap-String description.
         let lit = |c: &mut Self, b: &mut ChunkBuilder, s: &str| {
@@ -3793,6 +3900,11 @@ impl Compiler {
             Expr::Var(VarKind::Instance, n) => check(self, b, "ivar", n),
             Expr::Var(VarKind::Global, n) => check(self, b, "gvar", n),
             Expr::Var(VarKind::Class, n) => check(self, b, "cvar", n),
+            Expr::Var(VarKind::Local, n)
+                if self.scope_locals.last().is_some_and(|s| s.contains(n)) =>
+            {
+                lit(self, b, "local-variable")
+            }
             Expr::Var(VarKind::Local, n) => check(self, b, "local", n),
             Expr::Yield(_) => check(self, b, "yield", ""),
             Expr::Super { .. } => check(self, b, "super", ""),
@@ -3811,9 +3923,79 @@ impl Compiler {
                 args,
                 block: None,
             } if args.is_empty() => check(self, b, "local", name),
-            // Any other call (with a receiver or args) or an operator is a method.
-            Expr::Call { .. } | Expr::Binary(..) | Expr::Unary(..) | Expr::Index(..) => {
-                lit(self, b, "method")
+            // `a&.b` is `a.b` here.
+            Expr::If {
+                cond,
+                els: Some(els),
+                ..
+            } if crate::parser::Parser::is_safe_nav(cond) => {
+                match (safe_nav_receiver(cond), els.last().map(|s| &s.expr)) {
+                    (Some(recv), Some(Expr::Call { name, args, .. })) => self
+                        .compile_defined_call(
+                            b,
+                            Some(recv),
+                            name,
+                            &args.iter().collect::<Vec<_>>(),
+                        )?,
+                    _ => lit(self, b, "expression"),
+                }
+            }
+            Expr::Call { block: Some(_), .. } | Expr::Binary(BinOp::And | BinOp::Or, ..) => {
+                lit(self, b, "expression")
+            }
+            // Any other call or operator is a method, when its receiver and
+            // arguments are defined and the receiver answers it.
+            Expr::Call {
+                recv, name, args, ..
+            } => self.compile_defined_call(
+                b,
+                recv.as_deref(),
+                name,
+                &args.iter().collect::<Vec<_>>(),
+            )?,
+            Expr::Index(recv, idx) => {
+                self.compile_defined_call(b, Some(recv), "[]", &idx.iter().collect::<Vec<_>>())?
+            }
+            Expr::Unary(op, x) => {
+                let name = match op {
+                    UnOp::Neg => "-@",
+                    UnOp::Not => "!",
+                    UnOp::BitNot => "~",
+                };
+                self.compile_defined_call(b, Some(x), name, &[])?
+            }
+            Expr::Binary(op, l, r) => {
+                let name = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "/",
+                    BinOp::Mod => "%",
+                    BinOp::Pow => "**",
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Gt => ">",
+                    BinOp::Le => "<=",
+                    BinOp::Ge => ">=",
+                    BinOp::Cmp => "<=>",
+                    BinOp::CaseEq => "===",
+                    BinOp::Match => "=~",
+                    BinOp::NMatch => "!~",
+                    BinOp::BitAnd => "&",
+                    BinOp::BitOr => "|",
+                    BinOp::BitXor => "^",
+                    BinOp::Shl => "<<",
+                    BinOp::Shr => ">>",
+                    BinOp::And | BinOp::Or => unreachable!("matched above"),
+                };
+                self.compile_defined_call(b, Some(l), name, &[r])?
+            }
+            // An Array literal is defined when its elements are.
+            Expr::Array(items) => {
+                let exits = self.compile_all_defined(b, &items.iter().collect::<Vec<_>>())?;
+                lit(self, b, "expression");
+                patch_undefined(b, exits);
             }
             _ => lit(self, b, "expression"),
         }
@@ -3940,6 +4122,25 @@ fn sym_name(e: &Expr) -> Option<String> {
         Expr::Symbol(s) => Some(s.clone()),
         Expr::Str(parts) => match parts.as_slice() {
             [StrPart::Lit(s)] => Some(s.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Land the exits of [`Compiler::compile_all_defined`] here.
+fn patch_undefined(b: &mut ChunkBuilder, exits: Vec<usize>) {
+    let end = b.current_pos();
+    for j in exits {
+        b.patch_jump(j, end);
+    }
+}
+
+/// The written receiver in the nil test of a desugared `a&.b`.
+fn safe_nav_receiver(cond: &Expr) -> Option<&Expr> {
+    match cond {
+        Expr::Call { recv: Some(r), .. } => match &**r {
+            Expr::Assign(_, v) => Some(v),
             _ => None,
         },
         _ => None,

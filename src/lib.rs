@@ -38,6 +38,7 @@ pub mod rstr;
 pub mod rtime;
 pub mod rust_ffi;
 pub mod socket;
+pub mod stringio;
 pub mod thread;
 pub mod tiers;
 pub mod unicode_tables;
@@ -413,6 +414,23 @@ class IO
   module WaitWritable; end
   class EAGAINWaitReadable < Errno::EAGAIN; include WaitReadable; end
   class EAGAINWaitWritable < Errno::EAGAIN; include WaitWritable; end
+end
+
+# The files named in ARGV, or $stdin: `Kernel#gets` takes each in turn.
+ARGF = Object.new
+class << ARGF
+  include Enumerable
+  def gets(...); Kernel.gets(...); end
+  def readline(...); Kernel.readline(...); end
+  def readlines(...); Kernel.readlines(...); end
+  alias to_a readlines
+  def read; s = readlines.join; s; end
+  def each_line(*a); return to_enum(:each_line, *a) unless block_given?; while (l = Kernel.gets(*a)); yield l; end; self; end
+  alias each each_line
+  def argv; ARGV; end
+  def lineno; $.; end
+  def to_s; "ARGF"; end
+  alias inspect to_s
 end
 
 module MonitorMixin

@@ -194,6 +194,10 @@ pub mod ops {
     pub const MKBSTR: u16 = 62; // [kinds, parts...] -> heap String
                                 // The Regexp a `/…#{…}/o` literal site built on its first run, or nil.
     pub const REGEX_ONCE: u16 = 63; // [site] -> Regexp | nil
+    pub const YIELD_ARR: u16 = 65; // [args array] -> block result (`yield(*a)`)
+    pub const SUPER_ARR: u16 = 66; // [args array] -> super with those args
+    pub const SUPER_ARR_BLK: u16 = 67; // [args array, proc] -> super with those args + a new block
+    pub const DEFINED_CALL: u16 = 68; // [recv, name] -> "method" or nil
 }
 
 /// Sentinel bounds for beginless (`..hi`) and endless (`lo..`) ranges, carried
@@ -820,6 +824,10 @@ pub enum ProcKind {
     /// `Enumerable`'s elements: calling it appends its argument to
     /// `enum_sinks[usize]` and returns nil. Never escapes to user code.
     Collect(usize),
+    /// The native block an Enumerable method hands the receiver's own `each`:
+    /// each value yielded goes to the walk of this number
+    /// (`crate::builtins::walk_step`). Never escapes to user code.
+    Walk(u64),
     /// A native around-advice block (no template): calling it (via `yield` in an
     /// around handler) runs the intercepted method's original body once,
     /// un-advised. `usize` indexes the host's `around_stack`. Never escapes to
@@ -1087,7 +1095,7 @@ fn ruby_regex_to_fancy(source: &str, extended: bool) -> String {
 /// does not complete a character, keep their escape. The pattern's `source`
 /// is untouched; only what is compiled changes.
 fn decode_regex_byte_escapes(source: &str) -> std::borrow::Cow<'_, str> {
-    if !source.contains("\\x") {
+    if !source.contains("\\x") && !source.contains("\\0") {
         return std::borrow::Cow::Borrowed(source);
     }
     let b = source.as_bytes();
@@ -1107,6 +1115,17 @@ fn decode_regex_byte_escapes(source: &str) -> std::borrow::Cow<'_, str> {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' {
+            // `\0`, `\012`: an octal byte.
+            if b.get(i + 1) == Some(&b'0') {
+                let digits = b[i + 2..]
+                    .iter()
+                    .take(2)
+                    .take_while(|c| matches!(c, b'0'..=b'7'));
+                let (len, byte) = digits.fold((2, 0), |(n, v), c| (n + 1, v * 8 + (c - b'0')));
+                out.push_str(&format!("\\x{byte:02x}"));
+                i += len;
+                continue;
+            }
             if escape_at(i).is_none() {
                 // Any other escape, `\\` included, passes through whole.
                 let len = 1 + source[i + 1..].chars().next().map_or(0, char::len_utf8);
@@ -1561,6 +1580,10 @@ struct Frame {
 #[derive(Clone)]
 enum Signal {
     Break(Value),
+    /// A `break` that has left its block for the method that yielded to it, bound
+    /// for the call the block was written at: the one that adopted it as this
+    /// home (`enter_block_home`). Calls in between must not take it for theirs.
+    BreakOut(Value, u64),
     Next(Value),
     /// `return` value plus an optional target frame id. `None` is a local
     /// method-body return (consumed by the enclosing `run_method`); `Some(id)` is
@@ -2066,6 +2089,10 @@ struct FiberCell {
     /// `Fiber.yield` to suspend the currently running fiber.
     yielder: *const (),
     ctx: FiberContext,
+    /// `STACK_FLOOR` while this fiber runs.
+    floor: usize,
+    /// `PROC_DEPTH` where this fiber last stopped.
+    depth: usize,
     done: bool,
 }
 
@@ -2574,6 +2601,10 @@ fn merge_class(classes: &mut IndexMap<String, ClassDef>, name: String, def: Clas
     // common case here is a reopening that agrees. Only ever set the flag, so a
     // `module M` opened before a merge of an unrelated (default) def keeps it.
     existing.is_module |= def.is_module;
+    // A redefinition starts from the visibility its own body gives it.
+    for k in def.methods.keys() {
+        existing.visibility.shift_remove(k);
+    }
     for (k, v) in def.visibility {
         existing.visibility.insert(k, v);
     }
@@ -4422,7 +4453,7 @@ impl RubyHost {
                 ProcKind::Curried { .. }
                 | ProcKind::MethodCurried { .. }
                 | ProcKind::Composed { .. } => Some(-1),
-                ProcKind::Collect(_) | ProcKind::Around(_) => Some(1),
+                ProcKind::Collect(_) | ProcKind::Walk(_) | ProcKind::Around(_) => Some(1),
 
                 ProcKind::SetsMatch { inner, .. } => self.proc_arity(inner),
                 ProcKind::Normal => Some(
@@ -4479,6 +4510,7 @@ impl RubyHost {
                     ProcKind::MethodCurried { .. }
                     | ProcKind::Composed { .. }
                     | ProcKind::Collect(_)
+                    | ProcKind::Walk(_)
                     | ProcKind::Around(_)
                     | ProcKind::SetsMatch { .. } => return Some(v.clone()),
                     ProcKind::Normal => match requested {
@@ -4596,6 +4628,17 @@ impl RubyHost {
             scope,
             is_lambda: false,
             kind: ProcKind::Collect(idx),
+            home: None,
+        })
+    }
+    /// The native block of walk `id` (see [`ProcKind::Walk`]).
+    pub fn new_walk_block(&mut self, id: u64) -> Value {
+        let scope = self.cur_scope().clone();
+        self.alloc(RObj::Proc {
+            template: 0,
+            scope,
+            is_lambda: false,
+            kind: ProcKind::Walk(id),
             home: None,
         })
     }
@@ -6974,9 +7017,6 @@ impl RubyHost {
         // `require A; require B` answers false).
         const DEPS: &[(&str, &[&str])] = &[
             ("time", &["date"]),
-            ("digest/md5", &["digest"]),
-            ("digest/sha1", &["digest"]),
-            ("digest/sha2", &["digest"]),
             ("bigdecimal/util", &["bigdecimal"]),
             ("pp", &["prettyprint"]),
             ("tmpdir", &["fileutils", "etc"]),
@@ -7804,6 +7844,12 @@ impl RubyHost {
         crate::arity_table::is_module(name) || self.classes.get(name).is_some_and(|d| d.is_module)
     }
     /// The class name of a user object, if `v` is one.
+    /// The user's class of an instance of a subclassed built-in one
+    /// (`class H < Hash`).
+    pub fn derived_class(&self, v: &Value) -> Option<String> {
+        let Value::Obj(id) = v else { return None };
+        self.class_overrides.get(id).map(|c| c.to_string())
+    }
     pub fn object_class(&self, v: &Value) -> Option<String> {
         match self.obj(v) {
             Some(RObj::Object { class, .. }) => Some(class.clone()),
@@ -7991,6 +8037,28 @@ impl RubyHost {
                 return true;
             }
         }
+        // A class or module that `extend`s `class`, or inherits from one that does.
+        if let Some(name) = self.classref_name(v) {
+            let extends = |c: &str| {
+                self.classes.get(c).is_some_and(|d| {
+                    d.extends.iter().any(|m| {
+                        let m = self.resolve_module_name(m, c);
+                        m == class || self.class_is_ancestor(&m, class)
+                    })
+                })
+            };
+            let includes = |c: &str| {
+                let meta = format!("#<Class:{c}>");
+                self.classes.contains_key(&meta) && self.class_is_ancestor(&meta, class)
+            };
+            if self
+                .class_ancestry(&name)
+                .iter()
+                .any(|c| extends(c) || includes(c))
+            {
+                return true;
+            }
+        }
         // Walk the ancestry of the value's class when that class is user-defined
         // — covers both a plain user object and a native-backed builtin subclass
         // (`class Params < Hash`), whose `class_of` is the override, so
@@ -8164,6 +8232,7 @@ impl RubyHost {
                 own(&["Enumerator", "Enumerable"])
             }
             // `File < IO`, and IO includes `File::Constants` and Enumerable.
+            "StringIO" => own(&["Enumerable"]),
             "IO" => own(&["File::Constants", "Enumerable"]),
             "File" | "BasicSocket" => own(&["IO", "File::Constants", "Enumerable"]),
             "TCPSocket" => own(&[
@@ -8377,13 +8446,8 @@ impl RubyHost {
     }
     /// Whether `name` is a builtin class/type name (for constant resolution).
     pub fn is_builtin_class(&self, name: &str) -> bool {
-        // Every builtin exception is a class constant too, including the few not
-        // spelled `*Error` (`SystemExit`, `SignalException`, `Interrupt`). They
-        // are all top-level, so a qualified name is never one of them — without
-        // that guard a namespaced probe like `Foo::NegativeError` would resolve
-        // to a phantom class just for ending in "Error".
-        if is_builtin_exception_name(name) && (!name.contains("::") || name.starts_with("Errno::"))
-        {
+        // Every builtin exception is a class constant too.
+        if is_builtin_exception_name(name) {
             return true;
         }
         matches!(
@@ -8455,6 +8519,8 @@ impl RubyHost {
                 | "Digest::MD5"
                 | "Digest::SHA1"
                 | "Digest::SHA256"
+                | "Digest::SHA384"
+                | "Digest::SHA512"
                 | "OpenStruct"
                 | "SQLite3"
                 | "SQLite3::Database"
@@ -8485,6 +8551,7 @@ impl RubyHost {
                 // dispatched through `dispatch_classref`.
                 | "Zlib"
                 | "Zlib::Deflate"
+                | "Zlib::GzipFile"
                 | "Zlib::Inflate"
                 | "Zlib::GzipWriter"
                 | "Zlib::GzipReader"
@@ -8615,9 +8682,8 @@ impl RubyHost {
                 // on `Module`). Resolve the target from this class onward.
                 if let Some(target) = self.method_aliases.get(&name).and_then(|m| m.get(method)) {
                     let target = target.clone();
-                    if let Some(found) = self.find_method_owner(&name, &target) {
-                        return Some(found);
-                    }
+                    // A native target still wins over an included module's method.
+                    return self.find_method_owner(&name, &target);
                 }
                 // Included modules (transitively) take priority over the
                 // superclass (last include wins). Resolve each include against
@@ -12737,49 +12803,84 @@ fn gemspec_require_paths(spec: &std::path::Path) -> Option<Vec<String>> {
     (!paths.is_empty()).then_some(paths)
 }
 
-/// Whether `name` is a builtin exception class name (for ancestry).
-fn is_builtin_exception_name(name: &str) -> bool {
-    // Most are `*Error`; the rest are the handful MRI named otherwise. The
-    // `Errno::` family is the one namespaced group MRI defines itself.
-    name.ends_with("Error")
-        || name.starts_with("Errno::")
-        || matches!(
-            name,
-            "Exception" | "StopIteration" | "SystemExit" | "SignalException" | "Interrupt"
-        )
+/// Whether `name` is a builtin exception class: one of MRI's own, or of a
+/// library implemented natively here.
+pub fn is_builtin_exception_name(name: &str) -> bool {
+    name == "Exception" || builtin_exception_parent(name).is_some()
 }
 
-/// The direct superclass of a builtin exception class, mirroring MRI's tree
-/// (`error.c`). `Exception` itself has no exception parent (it derives from
-/// `Object`), and any `*Error` not listed sits directly under `StandardError` —
-/// the same default MRI uses for library-defined errors, and what makes a bare
-/// `rescue` catch them.
+/// The direct superclass of a builtin exception class, as MRI's `error.c` and
+/// its libraries declare it. None for `Exception`, which has no exception
+/// parent, and for any other name.
 fn builtin_exception_parent(name: &str) -> Option<&'static str> {
     Some(match name {
-        "Exception" => return None,
         // Direct children of Exception — deliberately NOT rescued by a bare
         // `rescue`, which is the whole point of keeping them off StandardError.
-        "NoMemoryError" | "ScriptError" | "SecurityError" | "SignalException" | "StandardError"
-        | "SystemExit" | "SystemStackError" => "Exception",
+        "NoMemoryError"
+        | "ScriptError"
+        | "SecurityError"
+        | "SignalException"
+        | "StandardError"
+        | "SystemExit"
+        | "SystemStackError"
+        | "Timeout::ExitException" => "Exception",
         "LoadError" | "NotImplementedError" | "SyntaxError" => "ScriptError",
         "Interrupt" => "SignalException",
-        // Intermediate parents inside StandardError.
+        "ArgumentError"
+        | "EncodingError"
+        | "FiberError"
+        | "IOError"
+        | "IndexError"
+        | "LocalJumpError"
+        | "NameError"
+        | "NoMatchingPatternError"
+        | "RangeError"
+        | "RegexpError"
+        | "RuntimeError"
+        | "SocketError"
+        | "SystemCallError"
+        | "ThreadError"
+        | "TypeError"
+        | "ZeroDivisionError"
+        | "Math::DomainError"
+        | "JSON::JSONError"
+        | "Zlib::Error"
+        | "SQLite3::Exception"
+        | "Fiddle::Error" => "StandardError",
         // Every `Errno::*` is a SystemCallError, which is what makes
         // `rescue SystemCallError` catch a missing file the same way MRI does.
         n if n.starts_with("Errno::") => "SystemCallError",
-        "UncaughtThrowError" => "ArgumentError",
-        "EOFError" => "IOError",
+        "UncaughtThrowError" | "Date::Error" => "ArgumentError",
+        "EOFError" | "IO::TimeoutError" => "IOError",
         "KeyError" | "StopIteration" => "IndexError",
-        "Date::Error" => "ArgumentError",
-        "ClosedQueueError" => "StopIteration",
+        "ClosedQueueError" | "Ractor::ClosedError" => "StopIteration",
         "NoMethodError" => "NameError",
         "FloatDomainError" => "RangeError",
-        "FrozenError" => "RuntimeError",
+        "FrozenError" | "Timeout::Error" | "Ractor::Error" => "RuntimeError",
         "NoMatchingPatternKeyError" => "NoMatchingPatternError",
-        // `Encoding`'s nested errors all derive from `EncodingError`, so
-        // `rescue EncodingError` catches an incompatible-concatenation raise.
-        n if n.starts_with("Encoding::") => "EncodingError",
-        _ => "StandardError",
+        "Regexp::TimeoutError" => "RegexpError",
+        "Socket::ResolutionError" => "SocketError",
+        "Encoding::CompatibilityError"
+        | "Encoding::ConverterNotFoundError"
+        | "Encoding::InvalidByteSequenceError"
+        | "Encoding::UndefinedConversionError" => "EncodingError",
+        "Ractor::IsolationError"
+        | "Ractor::MovedError"
+        | "Ractor::RemoteError"
+        | "Ractor::UnsafeError" => "Ractor::Error",
+        "JSON::ParserError" | "JSON::GeneratorError" => "JSON::JSONError",
+        "JSON::NestingError" => "JSON::ParserError",
+        "Zlib::BufError"
+        | "Zlib::DataError"
+        | "Zlib::MemError"
+        | "Zlib::NeedDict"
+        | "Zlib::StreamEnd"
+        | "Zlib::StreamError"
+        | "Zlib::VersionError"
+        | "Zlib::GzipFile::Error" => "Zlib::Error",
+        "SQLite3::SQLException" => "SQLite3::Exception",
+        "Fiddle::DLError" => "Fiddle::Error",
+        _ => return None,
     })
 }
 
@@ -13528,7 +13629,7 @@ fn run_method(
     // limit so runaway Ruby recursion raises a catchable SystemStackError
     // (host.rs maps "stack level too deep" to it) with a Ruby backtrace, instead
     // of overflowing the native stack and aborting the process.
-    if with_host(|h| h.frame_depth()) > 2000 {
+    if with_host(|h| h.frame_depth()) > 2000 || stack_exhausted() {
         return Err(format!(
             "stack level too deep: {}",
             method_name.as_deref().unwrap_or("(unknown)")
@@ -13675,7 +13776,7 @@ fn run_method(
         // against ruby 4.0.6: `def y; yield; p :afty; :fell; end; p(y { break 3 })`
         // prints `3` and never prints `:afty`. Dropping it (the old `_` arm) made
         // the whole call evaluate to nil.
-        Some(other @ Signal::Break(_)) => {
+        Some(other @ (Signal::Break(_) | Signal::BreakOut(..))) => {
             with_host(|h| h.signal = Some(other));
             r
         }
@@ -13846,6 +13947,8 @@ pub fn call_super_blk(
             let is_exc = with_host(|h| h.is_exception_class(&recv_class));
             if is_exc {
                 crate::builtins::exception_initialize(&self_obj, &recv_class, &args)?;
+            } else if with_host(|h| h.is_a(&self_obj, "StringIO")) {
+                crate::stringio::initialize(&self_obj, &args)?;
             } else if with_host(|h| h.is_struct_class(&recv_class)) {
                 crate::builtins::struct_default_init(&self_obj, &recv_class, &args)?;
             } else if let Some(root) =
@@ -14302,13 +14405,15 @@ pub fn run_begin(begin_id: usize) -> Result<Value, String> {
                 match rd.splat {
                     Some(sid) => {
                         let cv = run_template(sid, &[])?;
-                        let names: Vec<String> = with_host(|h| match h.as_array(&cv) {
-                            Some(arr) => arr.iter().filter_map(|v| h.classref_name(v)).collect(),
-                            None => h.classref_name(&cv).into_iter().collect(),
-                        });
-                        names
-                            .iter()
-                            .any(|c| with_host(|h| h.exc_matches(&exc_class, c)))
+                        let listed = with_host(|h| h.as_array(&cv)).unwrap_or_else(|| vec![cv]);
+                        let mut hit = false;
+                        for c in &listed {
+                            hit = rescue_matches(c, &excv, &exc_class)?;
+                            if hit {
+                                break;
+                            }
+                        }
+                        hit
                     }
                     None => false,
                 }
@@ -14362,6 +14467,25 @@ pub fn run_begin(begin_id: usize) -> Result<Value, String> {
         ran?;
     }
     result
+}
+
+/// Whether the `rescue` entry `c` catches `exc`: MRI asks `c === exc`, of a class
+/// or module only.
+fn rescue_matches(c: &Value, exc: &Value, exc_class: &str) -> Result<bool, String> {
+    let Some(name) = with_host(|h| h.classref_name(c)) else {
+        return Err(crate::builtins::raise_exc(
+            "TypeError",
+            "class or module required for rescue clause",
+        ));
+    };
+    if with_host(|h| h.exc_matches(exc_class, &name)) {
+        return Ok(true);
+    }
+    if with_host(|h| h.find_class_method(&name, "===").is_none()) {
+        return Ok(false);
+    }
+    let r = crate::builtins::dispatch(c, "===", std::slice::from_ref(exc), None)?;
+    Ok(with_host(|h| h.truthy(&r)))
 }
 
 /// Invoke a block/proc with the given arguments in the frame it was *created*
@@ -14501,7 +14625,7 @@ fn fiber_root_frame() -> Frame {
 
 /// `Fiber.new { |first| ... }`: build a suspended stackful coroutine whose body
 /// runs the block. Nothing executes until the first `resume`.
-pub fn new_fiber(block: Value) -> Value {
+pub fn new_fiber(block: Value) -> Result<Value, String> {
     let id = with_fibers(|fibers| {
         let id = fibers.len() as u32;
         fibers.push(FiberCell {
@@ -14511,11 +14635,21 @@ pub fn new_fiber(block: Value) -> Value {
                 frames: vec![fiber_root_frame()],
                 ..FiberContext::default()
             },
+            floor: 0,
+            depth: 0,
             done: false,
         });
         id
     });
-    let coro = corosensei::Coroutine::new(
+    let stack = corosensei::stack::DefaultStack::new(THREAD_STACK).map_err(|e| {
+        crate::builtins::raise_exc(
+            "FiberError",
+            &format!("can't alloc machine stack to fiber: {e}"),
+        )
+    })?;
+    let floor = corosensei::stack::Stack::limit(&stack).get() + STACK_RESERVE;
+    let coro = corosensei::Coroutine::with_stack(
+        stack,
         move |yielder: &corosensei::Yielder<Value, Value>, first: Value| {
             // Same thread → publish the yielder pointer so `Fiber.yield` (running
             // deep inside this body's VM) can reach it. Valid for the body's life.
@@ -14524,8 +14658,11 @@ pub fn new_fiber(block: Value) -> Value {
             call_proc(&block, std::slice::from_ref(&first))
         },
     );
-    with_fibers(|fibers| fibers[id as usize].coro = Some(coro));
-    with_host(|h| h.alloc(RObj::Fiber { id }))
+    with_fibers(|fibers| {
+        fibers[id as usize].coro = Some(coro);
+        fibers[id as usize].floor = floor;
+    });
+    Ok(with_host(|h| h.alloc(RObj::Fiber { id })))
 }
 
 /// `Fiber.yield(v)` — suspend the running fiber, handing `v` to `resume`'s
@@ -14544,7 +14681,23 @@ pub fn fiber_yield(v: Value) -> Result<Value, String> {
     // SAFETY: same-thread coroutine; the yielder lives for the whole fiber body,
     // and we only reach here from inside that body (its stack is live).
     let yielder = unsafe { &*(yp as *const corosensei::Yielder<Value, Value>) };
-    Ok(yielder.suspend(v))
+    let answer = yielder.suspend(v);
+    if let Some(home) = UNWIND_FIBER.with(|c| c.take()) {
+        raise_break_out(home);
+    }
+    Ok(answer)
+}
+
+thread_local! {
+    /// Set for the resume that unwinds a fiber: the home its break is bound for.
+    static UNWIND_FIBER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// End a suspended fiber early: its `Fiber.yield` breaks out for `home`, so the
+/// body's `ensure` clauses run.
+pub fn fiber_unwind(fiber: &Value, home: u64) -> Result<(), String> {
+    UNWIND_FIBER.with(|c| c.set(Some(home)));
+    fiber_resume(fiber, Value::Undef).map(|_| ())
 }
 
 /// `fiber.resume(v)` — run the fiber until its next `Fiber.yield` or its block
@@ -14569,9 +14722,17 @@ pub fn fiber_resume(fiber: &Value, v: Value) -> Result<Value, String> {
     let fiber_ctx = with_fibers(|fibers| std::mem::take(&mut fibers[id as usize].ctx));
     let caller_ctx = with_host(|h| h.install_fiber_ctx(fiber_ctx));
     let prev = CUR_FIBER.with(|c| c.replace(Some(id)));
+    let (floor, depth) = with_fibers(|fibers| {
+        let f = &fibers[id as usize];
+        (f.floor, f.depth)
+    });
+    let prev_depth = PROC_DEPTH.with(|c| c.replace(depth));
+    let prev_floor = STACK_FLOOR.with(|c| c.replace(floor));
 
     let out = coro.resume(v); // no host borrow held; body drives its own VM
 
+    STACK_FLOOR.with(|c| c.set(prev_floor));
+    let depth = PROC_DEPTH.with(|c| c.replace(prev_depth));
     CUR_FIBER.with(|c| c.set(prev));
     // Pull the fiber's context back out, restore the caller's.
     let mut fiber_ctx = with_host(|h| h.install_fiber_ctx(caller_ctx));
@@ -14595,7 +14756,10 @@ pub fn fiber_resume(fiber: &Value, v: Value) -> Result<Value, String> {
     };
     with_fibers(|fibers| {
         fibers[id as usize].ctx = fiber_ctx;
-        fibers[id as usize].coro = Some(coro);
+        // A finished fiber gives its stack back.
+        let f = &mut fibers[id as usize];
+        f.depth = depth;
+        f.coro = (!f.done).then_some(coro);
     });
     out
 }
@@ -14610,9 +14774,61 @@ pub fn fiber_alive(fiber: &Value) -> bool {
 
 // ---- Thread (real OS threads serialized by the GVL) ------------------------
 
-/// The stack of a Ruby thread: as deep as the main one, since the recursion
-/// guard counts frames, not bytes.
-const THREAD_STACK: usize = 64 << 20;
+/// The stack of a Ruby thread or fiber: address space, committed only as it is
+/// used.
+const THREAD_STACK: usize = 128 << 20;
+
+/// The most a stack keeps in reserve past the point where the recursion guard
+/// trips, for the native code running between two guarded calls.
+const STACK_RESERVE: usize = 4 << 20;
+
+thread_local! {
+    /// The address the running stack may not grow below: this thread's own
+    /// stack, or the running fiber's.
+    static STACK_FLOOR: std::cell::Cell<usize> = std::cell::Cell::new(thread_stack_floor());
+}
+
+/// The calling thread's `STACK_FLOOR`, from the bounds the system gives for it.
+fn thread_stack_floor() -> usize {
+    // SAFETY: plain queries about the calling thread, into locals.
+    let (low, size) = unsafe {
+        let me = libc::pthread_self();
+        #[cfg(target_os = "macos")]
+        {
+            let size = libc::pthread_get_stacksize_np(me);
+            let top = libc::pthread_get_stackaddr_np(me) as usize;
+            (top.saturating_sub(size), size)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+            let (mut low, mut size) = (std::ptr::null_mut(), 0);
+            if libc::pthread_getattr_np(me, &mut attr) == 0 {
+                libc::pthread_attr_getstack(&attr, &mut low, &mut size);
+                libc::pthread_attr_destroy(&mut attr);
+            }
+            (low as usize, size)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = me;
+            (0, 0)
+        }
+    };
+    low + STACK_RESERVE.min(size / 16)
+}
+
+/// The current stack position, near enough for the recursion guard.
+#[inline(never)]
+fn stack_position() -> usize {
+    let here = 0u8;
+    std::hint::black_box(&here) as *const u8 as usize
+}
+
+/// Whether the running stack is down to its reserve.
+fn stack_exhausted() -> bool {
+    stack_position() < STACK_FLOOR.with(|c| c.get())
+}
 
 /// `Thread.new(*args) { |*args| … }` — spawn an OS thread running `block` under
 /// the GVL. The new thread waits for its spawner to release it, giving MRI's
@@ -15312,7 +15528,7 @@ impl ProcDepth {
             c.set(next);
             next
         });
-        if depth > PROC_DEPTH_LIMIT {
+        if depth > PROC_DEPTH_LIMIT || stack_exhausted() {
             PROC_DEPTH.with(|c| c.set(c.get() - 1));
             return Err("stack level too deep: block".to_string());
         }
@@ -15597,11 +15813,13 @@ pub fn call_proc_self_ctx(
                 })
             }));
         }
+        ProcKind::Walk(id) => return crate::builtins::walk_step(id, args),
         ProcKind::Collect(idx) => {
             // A multi-value `yield a, b` collects as an Array element, matching
             // how `to_a` groups multiple yielded values; a single value is stored
             // as-is.
             let elem = match args {
+                [] => Value::Undef,
                 [single] => single.clone(),
                 many => with_host(|h| h.new_array(many.to_vec())),
             };
@@ -15942,11 +16160,7 @@ thread_local! {
 /// `proc` returns the object.
 pub fn enter_block_home(block: Option<&Value>) -> Option<u64> {
     let block = block?;
-    let id = NEXT_BLOCK_HOME.with(|c| {
-        let id = c.get();
-        c.set(id + 1);
-        id
-    });
+    let id = next_block_home();
     let stamped = with_host(|h| match h.obj_mut(block) {
         Some(RObj::Proc { home, .. }) => {
             *home = Some(id);
@@ -15959,6 +16173,15 @@ pub fn enter_block_home(block: Option<&Value>) -> Option<u64> {
     }
     BLOCK_HOMES.with(|s| s.borrow_mut().push(id));
     Some(id)
+}
+
+/// A home id no other call has.
+pub fn next_block_home() -> u64 {
+    NEXT_BLOCK_HOME.with(|c| {
+        let id = c.get();
+        c.set(id + 1);
+        id
+    })
 }
 
 /// The call that adopted a block has returned: its id leaves the stack, so a
@@ -16194,6 +16417,39 @@ pub fn take_break() -> Option<Value> {
                 None
             }
         }
+        _ => None,
+    })
+}
+/// After `block` was yielded to: turn a `break` out of it into one bound for the
+/// call that adopted the block, so that no loop or iterator the yield sits in
+/// takes it.
+pub fn defer_break(block: &Value) {
+    with_host(|h| {
+        let home = match h.obj(block) {
+            Some(RObj::Proc { home: Some(id), .. }) => *id,
+            _ => return,
+        };
+        if !matches!(h.signal, Some(Signal::Break(_)))
+            || !BLOCK_HOMES.with(|s| s.borrow().contains(&home))
+        {
+            return;
+        }
+        if let Some(Signal::Break(v)) = h.signal.take() {
+            h.signal = Some(Signal::BreakOut(v, home));
+        }
+    })
+}
+/// Raise a break bound for `home`.
+pub fn raise_break_out(home: u64) {
+    with_host(|h| h.signal = Some(Signal::BreakOut(Value::Undef, home)));
+}
+/// Consume a pending break bound for `home`.
+pub fn take_break_out(home: u64) -> Option<Value> {
+    with_host(|h| match &h.signal {
+        Some(Signal::BreakOut(_, id)) if *id == home => match h.signal.take() {
+            Some(Signal::BreakOut(v, _)) => Some(v),
+            _ => None,
+        },
         _ => None,
     })
 }

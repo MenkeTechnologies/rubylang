@@ -4,7 +4,7 @@ use crate::host::{self, StdinSource};
 
 /// Native stack for the interpreter thread; the same reservation the `ruby`
 /// binary runs its program on (`src/main.rs`).
-const INTERPRETER_STACK: usize = 1024 * 1024 * 1024;
+pub const INTERPRETER_STACK: usize = 1024 * 1024 * 1024;
 
 /// Unwind payload `exit!` raises inside an embedded run in place of
 /// `process::exit`: it skips `ensure`/`rescue` and is caught by [`run_program`].

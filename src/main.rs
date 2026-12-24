@@ -15,7 +15,7 @@ fn main() -> ExitCode {
     // worker stack lifts that ceiling; the frame-depth guard in run_method still
     // turns genuinely-unbounded recursion into a catchable SystemStackError.
     std::thread::Builder::new()
-        .stack_size(1024 * 1024 * 1024)
+        .stack_size(rubylang::embed::INTERPRETER_STACK)
         .spawn(run)
         .expect("spawn main worker thread")
         .join()

@@ -8554,3 +8554,472 @@ b
 s2
 true
 true
+#==#
+ens
+ens
+ens
+ens
+ens
+ens
+ens
+ens
+ens
+ens
+ens
+ens
+ens
+ens
+ens
+ens
+[0, 1, 2]
+0
+[0, 1]
+[[0, 0]]
+5
+[0, 1, 2]
+true
+[[0, 1], [2, 3]]
+true
+3
+[0, 1]
+false
+false
+[[0, 1]]
+[]
+4
+false
+ens
+ens
+[0, 2]
+[0, 2]
+y3
+m3
+y1
+m1
+y2
+m2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+[3, 1]
+y2
+[2]
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y2
+y3
+y1
+y3
+y1
+y2
+[6, 2, 4]
+[3, 1]
+[2]
+6
+16
+6
+6
+{true => [3, 1], false => [2]}
+[[3, 2], [1]]
+2
+[1, 2, 3]
+1
+[3, 1, 2]
+[[3, 0], [1, 1], [2, 2]]
+[0, 1, 4]
+[[3, 1], [1, 2], [2, 3]]
+[3, 1, 2]
+[[3, 4], [1, 5], [2, 6]]
+[[3, 1], [2]]
+J
+3
+Set[3, 1, 2]
+false
+{3 => 1, 1 => 1, 2 => 1}
+[2, 1, 3]
+[3, 1, 2]
+[3, 1, 2]
+[3, 1]
+[4, 2, 3]
+[#<Enumerator: #<J:X @a=[3, 1, 2]>:each_with_index>, #<Enumerator: #<J:X @a=[3, 1, 2]>:map>, #<Enumerator: #<J:X @a=[3, 1, 2]>:each_slice(2)>]
+y3
+y1
+y2
+[1, 2]
+y3
+y3
+y3
+3
+300
+:b
+y3
+[3, 1]
+[[1, 2], 3, nil, [4, 5]]
+[1, 3, nil, [4, 5]]
+[[1, 2], [3, nil], [nil, nil], [4, 5]]
+[[1, 2], [3], [], [[4, 5]]]
+[[1, 2], 3, [4, 5]]
+[[1, 2], 3, nil, [4, 5]]
+[[[1, 2], 0], [3, 1], [nil, 2], [[4, 5], 3]]
+[1, 2]
+[[[1, 2], 3], [nil, [4, 5]]]
+2
+{[1, 2] => [[1, 2]], 3 => [3], nil => [nil], [4, 5] => [[4, 5]]}
+[[[1, 2], [4, 5]], [3, nil]]
+[[1, 2], 3, nil, [4, 5]]
+[[[[1, 2], 3], nil], [4, 5]]
+[[1, 2], 3, nil, [4, 5]]
+true
+5
+1
+3
+8
+8
+r8
+8
+[1, 1]
+[1]
+[2]
+1
+1
+#==#
+"method"
+nil
+nil
+nil
+nil
+nil
+"method"
+nil
+"method"
+nil
+nil
+"method"
+"expression"
+"method"
+"method"
+"method"
+nil
+nil
+nil
+nil
+"method"
+nil
+nil
+"method"
+"method"
+"method"
+nil
+"expression"
+"method"
+"expression"
+"expression"
+"method"
+nil
+"expression"
+"expression"
+"expression"
+"expression"
+["method", nil, nil, "method"]
+nil
+nil
+nil
+"method"
+nil
+#==#
+1 ["XYc", true, 2]
+2 IOError: not opened for writing
+3 ["a\n", 1, "b", "c\nd", "", nil, true]
+4 EOFError: end of file reached
+5 EOFError: end of file reached
+6 ["lo", "llo", nil, ""]
+7 "1\n2\n3\n\na12x007AB"
+8 ["QQZb", "QQZb"]
+9 IOError: not opened for writing
+10 ["x", "not opened for reading"]
+11 ["abcx", "", 4]
+12 [true, [IOError, "not opened for reading"], "not opened for writing"]
+13 ["a", "b", "c"]
+14 [[0, "b"], [1, "a"], [2, "c"]]
+15 ["a", "b", "c"]
+16 ["a", "b", "c", 97, 98]
+17 ["cd", 4, 4, false, true, 0, nil]
+18 "q"
+19 ["ab", "bc", "c", EOFError]
+20 "\u0000\u0000\u0000a"
+21 ["HEY!", MyIO, false, true]
+22 ["a", "b"]
+23 "cap\n1"
+24 ["Aa b", #<Encoding:UTF-8>, nil]
+25 TypeError: no implicit conversion of Integer into String
+26 ["l1\n", "l2\n", 2]
+27 ArgumentError: negative length -1 given
+28 true
+29 [false, true, "x"]
+30 ["in1\n", "in2\n"]
+#==#
+700
+SystemStackError
+SystemStackError
+SystemStackError
+SystemStackError
+SystemStackError
+4498500
+#==#
+1 [1, 2]
+2 ["zz"]
+3 ["zz"]
+4 ["zz"]
+5 1
+6 [1, 2, StopIteration]
+7 [1, 2]
+8 [2, 4]
+#==#
+1
+2
+1
+3
+#==#
+"pe: --opt"
+"pe: --opt"
+"pe: --opt"
+"pe: --opt"
+"pe: --opt"
+"pe: --opt"
+"pe: -q 1"
+"pe: -n z"
+#==#
+:got
+:got2
+#==#
+1 [{v: true, n: 3, l: ["x", "y"], t: :text, o: nil, r: ["foo", "bar"]}, ["a", "b"]]
+Usage: x [options]
+
+Specific:
+    -v, --[no-]verbose               Run verbosely
+    -n, --num N                      A number
+    -l, --list A,B                   List
+        --type TYPE                  Type (text, binary)
+    -o, --opt [X]                    Optional
+    -r, --require LIB                Req
+                                     more text
+2 nil
+3 OptionParser::InvalidOption: invalid option: --bogus
+4 OptionParser::InvalidArgument: invalid argument: -n x
+5 OptionParser::MissingArgument: missing argument: -n
+6 OptionParser::InvalidArgument: invalid argument: --type zip
+7 {v: false, t: :binary}
+8 {a: true, bee: "1", "cee-dee": 2.5}
+9 ["x", "y", "-n"]
+10 ["x", "-v", "y"]
+11 "pp 1.2"
+12 {v: true, n: 5}
+13 10
+Usage: z
+        --x=MANDATORY                re
+    -h, --help                       Help
+14 []
+15 OptionParser::InvalidArgument: invalid argument: --x a
+16 []
+17 {"q" => "1", "long" => false}
+#==#
+1 [["a", "b"], ["1", "x, y"]]
+2 [{"a" => "1", "b" => "2"}, {"a" => "3", "b" => "4"}]
+3 2.5
+4 {a_b: "1", c: "2"}
+5 [CSV::Table, ["1", "3"], CSV::Row, ["a", "b"], "a,b\n1,2\n3,4\n", 2]
+6 "1,,\"x,y\",\"q\"\"r\",\"\", s\na,b\n"
+7 "1,a b,\n"
+8 ["1", "2"]
+9 CSV::MalformedCSVError: Unclosed quoted field in line 1.
+10 ["x", "y", "z"]
+11 "x,y\n1,2\n"
+12 [1, [1, 2], ["a", "b"], "1,2\n", {"a" => 1, "b" => 2}, "#<CSV::Row \"a\":1 \"b\":2>"]
+13 [["a", "b"]]
+14 [["a", "b"], [], ["1", "2"]]
+15 [["a", "b"], ["1", "2"]]
+16 [["a", "b"], ["1", "2"]]
+17 ["a", "b"]
+18 ["2"]
+19 CSV::MalformedCSVError: Illegal quoting in line 1.
+20 "\"a\",\"1\"\n"
+21 Date
+22 "a,b,c\n1,2,9\n"
+23 [["a", "b"], ["1", "2"]]
+#==#
+"pe: -b"
+#<PE: -b>
+["-b"]
+"pe: -b a"
+"pe: -b a"
+"pe: q"
+"pe: w q"
+[1]
+"private method 'fl' called for module MF"
+2
+true
+true
+1970-01-01 00:00:00 UTC
+"a"
+"AB2"
+4
+4.24
+true
+#==#
+[1, 2]
+[1, 2]
+[1, 2]
+[[1]]
+#==#
+:any
+:outer
+"class or module required for rescue clause"
+N::IOError
+N::IOError
+IOError
+#==#
+"0cc175b9c0f1b6a831c399e269772661"
+"86f7e437faa5a7fce15d1ddcb9eaeaea377667b8"
+"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+"54a59b9f22b0b80880d8427e548b7c23abd873486e1f035dce9cd697e85175033caa88e6d57bc35efae0b5afd3145f31"
+"H0D8ktokFpR1CXnubPWC8tXX0o4YM13gWrxU0FYOD1MChgxlK/CNVgJSql50IQVG82n7u86MEs/HlXsmUv6adQ=="
+"1f40fc92da24"
+true
+32
+"e3b0c442"
+#==#
+I, [T]  INFO -- app: a
+D, [T] DEBUG -- app: blk
+E, [T] ERROR -- app: boom (RuntimeError)
+
+WARN|app|w
+false
+2
+#==#
+[2, 3, 5, 7, 11]
+[[2, 2], [3, 1]]
+true
+[2, 3, 5, 7, 11, 13, 17, 19]
+-2
+Matrix[[7, 10], [15, 22]]
+Matrix[[1, 3], [2, 4]]
+5.0
+Matrix[[(-2/1), (1/1)], [(3/2), (-1/2)]]
+[3, 2, 1]
+TSort::Cyclic
+["a", "b c", "d e"]
+"it\\'s"
+"a b\\ c"
+{"car" => "car", "cat" => "cat"}
+#==#
+[".", "./a", "./a/b", "./a/b/f", "./c", "./c/b", "./c/b/f", "./h"]
+["c", "h"]
+true
+[1, {a: 2}]
+[1, {a: 2}]
+"hi"
+".txt"
+nil
+#==#
+1
+"private method 'new' called for class S"
+1
+1
+2
+[:got, 3]
+1
+"ABC"
+#==#
+[Math::DomainError, StandardError, true]
+[Timeout::Error, RuntimeError, true]
+[JSON::ParserError, JSON::JSONError, true]
+[JSON::NestingError, JSON::ParserError, true]
+[JSON::GeneratorError, JSON::JSONError, true]
+[Zlib::DataError, Zlib::Error, true]
+[Zlib::GzipFile::Error, Zlib::Error, true]
+[Regexp::TimeoutError, RegexpError, true]
+[IO::TimeoutError, IOError, true]
+[Encoding::CompatibilityError, EncodingError, true]
+[SocketError, StandardError, true]
+[KeyError, IndexError, true]
+JSON::ParserError
+"Numerical argument is out of domain - sqrt"
+NameError
+"uninitialized constant FooBarError"
+nil
+"constant"
+"constant"
+nil
+"m"
+"uninitialized constant FooBarError"
