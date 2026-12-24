@@ -14783,6 +14783,12 @@ const THREAD_STACK: usize = 128 << 20;
 /// trips, for the native code running between two guarded calls.
 const STACK_RESERVE: usize = 4 << 20;
 
+/// The smallest stack guarded by bytes. One Ruby call can take a tenth of a
+/// default 2 MiB Rust thread in a debug build, which leaves no room for a
+/// reserve; there only the frame count applies. The interpreter's own threads
+/// and fibers are far larger.
+const GUARDED_STACK: usize = 4 << 20;
+
 thread_local! {
     /// The address the running stack may not grow below: this thread's own
     /// stack, or the running fiber's.
@@ -14816,6 +14822,9 @@ fn thread_stack_floor() -> usize {
             (0, 0)
         }
     };
+    if size < GUARDED_STACK {
+        return 0;
+    }
     low + STACK_RESERVE.min(size / 16)
 }
 
