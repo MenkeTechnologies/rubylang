@@ -87,6 +87,7 @@ pub(crate) const KEYWORDS: &[&str] = &[
     "def", "end", "if", "elsif", "else", "unless", "while", "until", "for", "in", "do", "return",
     "break", "next", "yield", "then", "case", "when", "nil", "true", "false", "and", "or", "not",
     "class", "module", "begin", "rescue", "ensure", "self", "super", "retry", "redo", "alias",
+    "undef",
 ];
 
 /// Tokenize `src`. Returns an error string on an unterminated string or an
@@ -189,10 +190,179 @@ fn strip_squiggly(body: &str) -> String {
     out
 }
 
-/// Whether the next non-blank line (skipping whitespace, blank lines, and
-/// comments) begins with a `.method` call — a leading-dot chain continuation.
-/// `..`/`...` (a range) does not count.
-fn next_line_leading_dot(b: &[u8], mut j: usize) -> bool {
+/// The bracket closing a `%`-literal opened by `open` (`(`→`)`), or `open`
+/// itself for an unpaired delimiter.
+fn closing_delim(open: u8) -> u8 {
+    match open {
+        b'[' => b']',
+        b'(' => b')',
+        b'{' => b'}',
+        b'<' => b'>',
+        other => other,
+    }
+}
+
+/// Whether `c` can delimit a `%`-literal here. MRI allows any punctuation; `=`
+/// is left to the `%=` operator.
+fn percent_delim(c: u8) -> bool {
+    c.is_ascii_punctuation() && c != b'='
+}
+
+/// Newlines in a skipped stretch of source.
+fn count_lines(b: &[u8]) -> u32 {
+    b.iter().filter(|c| **c == b'\n').count() as u32
+}
+
+/// Offset of the delimiter that ends a quoted body starting at `i`, honouring
+/// nested bracket delimiters, backslash escapes and — when `interp` — `#{…}`.
+fn quoted_end(b: &[u8], mut i: usize, open: u8, interp: bool) -> Option<usize> {
+    let close = closing_delim(open);
+    let mut depth = 1u32;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'#' if interp && b.get(i + 1) == Some(&b'{') => {
+                i = interpolation_end(b, i + 2)?;
+                continue;
+            }
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            c if c == open => depth += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Offset just past the `}` that closes an interpolation whose code starts at
+/// `i`. The code is scanned as code: a brace or quote inside a nested string,
+/// `%`-literal, regexp, character literal, comment or punctuation global does
+/// not count.
+pub(crate) fn interpolation_end(b: &[u8], mut i: usize) -> Option<usize> {
+    /// What the previous token was, which decides whether `/`, `%` and `?`
+    /// start a literal or are operators.
+    #[derive(PartialEq)]
+    enum Prev {
+        Start,
+        Name,
+        Value,
+    }
+    let mut prev = Prev::Start;
+    let mut depth = 1u32;
+    let mut space = false;
+    while i < b.len() {
+        let c = b[i];
+        let next = b.get(i + 1).copied().unwrap_or(0);
+        // A literal starts at an expression start, or as a spaced command
+        // argument with nothing between the sigil and its body (`foo /re/`).
+        let literal_here =
+            prev == Prev::Start || (prev == Prev::Name && space && !matches!(next, b' ' | b'='));
+        let was_space = std::mem::replace(&mut space, false);
+        match c {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                space = true;
+                i += 1;
+                if c == b'\n' {
+                    prev = Prev::Start;
+                }
+                continue;
+            }
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'{' => {
+                depth += 1;
+                prev = Prev::Start;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+                prev = Prev::Value;
+            }
+            b'"' | b'\'' | b'`' => {
+                i = quoted_end(b, i + 1, c, c != b'\'')?;
+                prev = Prev::Value;
+            }
+            b'$' => {
+                // `$"`, `$'`, `$/`: the punctuation names the global.
+                if !ident_byte(next) {
+                    i += 1;
+                }
+                prev = Prev::Value;
+            }
+            b'/' if literal_here => {
+                i = quoted_end(b, i + 1, b'/', true)?;
+                prev = Prev::Value;
+            }
+            b'%' if literal_here => {
+                let typed = matches!(
+                    next,
+                    b'q' | b'Q' | b'w' | b'W' | b'i' | b'I' | b'r' | b's' | b'x'
+                );
+                let at = if typed { i + 2 } else { i + 1 };
+                match b.get(at) {
+                    Some(&open) if open.is_ascii_punctuation() => {
+                        let interp = !matches!(next, b'q' | b'w' | b'i' | b's');
+                        i = quoted_end(b, at + 1, open, interp)?;
+                        prev = Prev::Value;
+                    }
+                    _ => prev = Prev::Start,
+                }
+            }
+            // `?x` / `?\n` — one character, not followed by more of a name.
+            b'?' if prev != Prev::Value && (prev == Prev::Start || was_space) => {
+                let len = if next == b'\\' { 2 } else { utf8_len(next) };
+                let alone = !b.get(i + 1 + len).is_some_and(|c| ident_byte(*c));
+                if alone && !next.is_ascii_whitespace() {
+                    i += len;
+                    prev = Prev::Value;
+                } else {
+                    prev = Prev::Start;
+                }
+            }
+            c if ident_byte(c) => {
+                let start = i;
+                while b.get(i + 1).is_some_and(|c| ident_byte(*c)) {
+                    i += 1;
+                }
+                let word = std::str::from_utf8(&b[start..=i]).unwrap_or("");
+                prev = if c.is_ascii_digit()
+                    || matches!(word, "self" | "end" | "nil" | "true" | "false")
+                {
+                    Prev::Value
+                } else if KEYWORDS.contains(&word) {
+                    Prev::Start
+                } else {
+                    // `empty?` / `save!` take their suffix with them.
+                    if matches!(b.get(i + 1), Some(b'?' | b'!')) && b.get(i + 2) != Some(&b'=') {
+                        i += 1;
+                    }
+                    Prev::Name
+                };
+            }
+            b')' | b']' => prev = Prev::Value,
+            _ => prev = Prev::Start,
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether the line after a newline continues the expression before it: the
+/// next line (skipping whitespace, blank lines and comments) begins with a
+/// `.method` / `&.method` call, or — since Ruby 4.0 — with `&&`, `||`, `and` or
+/// `or`. `..`/`...` (a range) does not count.
+fn next_line_continues(b: &[u8], mut j: usize) -> bool {
     loop {
         while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
             j += 1;
@@ -206,7 +376,74 @@ fn next_line_leading_dot(b: &[u8], mut j: usize) -> bool {
         }
         break;
     }
-    b.get(j) == Some(&b'.') && b.get(j + 1) != Some(&b'.')
+    let rest = b.get(j..).unwrap_or_default();
+    let word = |w: &[u8]| {
+        rest.starts_with(w)
+            && !rest
+                .get(w.len())
+                .is_some_and(|c| ident_byte(*c) || *c == b':')
+    };
+    (rest.first() == Some(&b'.') && rest.get(1) != Some(&b'.'))
+        || rest.starts_with(b"&.")
+        || rest.starts_with(b"&&")
+        || rest.starts_with(b"||")
+        || word(b"and")
+        || word(b"or")
+}
+
+/// Whether the last token names a method rather than operating on what follows:
+/// `def ==`, `def self.+`, `x.then`, `alias eql? ==`, `alias a= b=`. A newline
+/// after it ends the line.
+fn ends_with_method_name(out: &[Token]) -> bool {
+    let Some(last) = out.last() else {
+        return false;
+    };
+    let before = |n: usize| out.len().checked_sub(n + 1).map(|k| &out[k]);
+    let is_alias = |t: Option<&Token>| {
+        t.is_some_and(|t| t.line == last.line && t.kind == Tok::Keyword("alias".into()))
+    };
+    let named = match before(1).map(|t| &t.kind) {
+        Some(Tok::Keyword(k)) => k == "def" || k == "undef",
+        Some(Tok::Op(o)) => matches!(o.as_str(), "." | "&." | "::"),
+        _ => false,
+    };
+    let setter = last.kind == Tok::Op("=".into()) && !last.space;
+    (named && last.kind != Tok::Op("(".into()))
+        || is_alias(before(2))
+        || (setter && (is_alias(before(3)) || is_alias(before(4))))
+}
+
+/// Whether a trailing `label:` ends its line because it sits in an unbracketed
+/// `in a:, b:` pattern or `def m a:, b:` parameter list. Everywhere else a
+/// label at the end of a line takes its value from the next one.
+fn label_ends_line(out: &[Token]) -> bool {
+    let n = out.len();
+    let is_label = n >= 2
+        && out[n - 1].kind == Tok::Op(":".into())
+        && !out[n - 1].space
+        && matches!(
+            out[n - 2].kind,
+            Tok::Ident(_) | Tok::Const(_) | Tok::Keyword(_)
+        );
+    if !is_label {
+        return false;
+    }
+    let mut depth = 0i32;
+    for t in out[..n - 2].iter().rev() {
+        match &t.kind {
+            Tok::Newline | Tok::Semicolon => return false,
+            Tok::Op(o) if matches!(o.as_str(), ")" | "]" | "}") => depth += 1,
+            Tok::Op(o) if matches!(o.as_str(), "(" | "[" | "{") => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Tok::Keyword(k) if depth == 0 && (k == "in" || k == "def") => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether a `<<` here begins a heredoc rather than a left-shift: true after a
@@ -223,9 +460,18 @@ fn heredoc_here(out: &[Token], after: &[u8], space_before: bool) -> bool {
     let bare_ok = if squiggly {
         matches!(after_flag.first(), Some(c) if c.is_ascii_alphabetic() || *c == b'_')
     } else {
-        // Quoted (`<<"X"`/`<<'X'`) or bare uppercase/`_` (`<<END`) delimiters
-        // are the only heredoc candidates; `<< x` is a left shift.
-        matches!(after_flag.first(), Some(c) if c.is_ascii_uppercase() || *c == b'_')
+        // A bare uppercase/`_` delimiter (`<<END`); a lowercase one (`<<eos`)
+        // only when a line of the program is that terminator, since `a <<b` is
+        // far more often a shift. `<< x` is always a shift.
+        match after_flag.first() {
+            Some(c) if c.is_ascii_uppercase() || *c == b'_' => true,
+            Some(c) if ident_start(*c) => {
+                let len = after_flag.iter().take_while(|c| ident_byte(**c)).count();
+                let (name, rest) = after_flag.split_at(len);
+                rest.split(|c| *c == b'\n').skip(1).any(|l| l == name)
+            }
+            _ => false,
+        }
     };
     if !quoted && !bare_ok {
         return false;
@@ -239,7 +485,8 @@ fn heredoc_here(out: &[Token], after: &[u8], space_before: bool) -> bool {
         None => true,
         Some(t) => match &t.kind {
             Tok::Op(o) if o != ")" && o != "]" && o != "}" => true,
-            Tok::Keyword(_) => true,
+            // `class <<self` opens a singleton class.
+            Tok::Keyword(k) => k != "class",
             _ => space_before,
         },
     }
@@ -259,21 +506,20 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
     // Whether a newline here continues the previous expression (last real token
     // is a binary op / comma / dot / open bracket / `=`).
     let continues = |out: &[Token]| -> bool {
+        if ends_with_method_name(out) || label_ends_line(out) {
+            return false;
+        }
         let mut iter = out.iter().rev().filter(|t| t.kind != Tok::Newline);
         match iter.next() {
             None => true,
             Some(t) => {
-                // A block-introducing keyword (`then`/`in`/`do`/…) normally
-                // continues onto the next line, EXCEPT when it is a method name —
-                // `def in` / `def then` (prism/node.rb) is a no-param def whose
-                // body is on the next line, so the newline must be kept.
+                // A block-introducing keyword (`then`/`in`/`do`/…) continues
+                // onto the next line (one that is a method name was ruled out
+                // above).
                 if matches!(&t.kind, Tok::Keyword(k)
-                    if matches!(k.as_str(), "and"|"or"|"not"|"if"|"unless"|"while"|"until"|"do"|"then"|"else"|"in"))
+                    if matches!(k.as_str(), "and"|"or"|"not"|"if"|"unless"|"elsif"|"while"|"until"|"when"|"do"|"then"|"else"|"in"))
                 {
-                    return !matches!(
-                        iter.next().map(|p| &p.kind),
-                        Some(Tok::Keyword(k)) if k == "def"
-                    );
+                    return true;
                 }
                 // `!` and `~` are prefix-only operators: they never end a line
                 // that continues onto the next, but they *can* be a bare method
@@ -299,9 +545,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             }
             b'\n' => {
                 // A newline is swallowed when the previous line clearly continues
-                // (trailing operator) OR the next line starts with `.method` (a
+                // (trailing operator) OR the next line starts with one (a
                 // leading-dot method chain).
-                if !continues(&out) && !next_line_leading_dot(b, i + 1) {
+                if !continues(&out) && !next_line_continues(b, i + 1) {
                     out.push(Token {
                         kind: Tok::Newline,
                         line,
@@ -617,131 +863,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                         i += 1 + cl;
                         continue;
                     }
-                    // A `#{ … }` interpolation in a double-quoted string is copied
-                    // verbatim (the parser re-scans it), balancing braces and any
-                    // nested string literals so an inner `"` doesn't end us.
-                    if dq && ch == b'#' && i + 1 < b.len() && b[i + 1] == b'{' {
-                        s.push('#');
-                        s.push('{');
-                        i += 2;
-                        let mut depth = 1u32;
-                        // Track the previous significant byte so a `/` can be
-                        // classified as a regex start vs. a division operator.
-                        // `#{` opens an expression context, so a leading `/` is a
-                        // regex. Regex-start context = expression start or after an
-                        // operator/opening bracket.
-                        let mut last: u8 = b'{';
-                        while i < b.len() && depth > 0 {
-                            let d = b[i];
-                            match d {
-                                b'{' => depth += 1,
-                                b'}' => depth -= 1,
-                                b'"' | b'\'' => {
-                                    // skip a nested string literal wholesale
-                                    let q = d;
-                                    s.push(q as char);
-                                    i += 1;
-                                    while i < b.len() && b[i] != q {
-                                        if b[i] == b'\\' && i + 1 < b.len() {
-                                            s.push('\\');
-                                            let cl = utf8_len(b[i + 1]);
-                                            s.push_str(&src[i + 1..i + 1 + cl]);
-                                            i += 1 + cl;
-                                            continue;
-                                        }
-                                        if b[i] == b'\n' {
-                                            line += 1;
-                                        }
-                                        let cl = utf8_len(b[i]);
-                                        s.push_str(&src[i..i + cl]);
-                                        i += cl;
-                                    }
-                                    if i < b.len() {
-                                        s.push(q as char);
-                                        i += 1;
-                                    }
-                                    last = q;
-                                    continue;
-                                }
-                                b'/' if matches!(
-                                    last,
-                                    b'{' | b'('
-                                        | b'['
-                                        | b','
-                                        | b';'
-                                        | b':'
-                                        | b'='
-                                        | b'<'
-                                        | b'>'
-                                        | b'!'
-                                        | b'&'
-                                        | b'|'
-                                        | b'^'
-                                        | b'~'
-                                        | b'+'
-                                        | b'-'
-                                        | b'*'
-                                        | b'/'
-                                        | b'%'
-                                        | b'?'
-                                ) =>
-                                {
-                                    // Skip a regex literal wholesale: quotes inside
-                                    // it are literal, not string delimiters. A `/`
-                                    // inside a `[...]` character class is literal too.
-                                    s.push('/');
-                                    i += 1;
-                                    let mut in_class = false;
-                                    while i < b.len() {
-                                        let c = b[i];
-                                        if c == b'\\' && i + 1 < b.len() {
-                                            s.push('\\');
-                                            let cl = utf8_len(b[i + 1]);
-                                            s.push_str(&src[i + 1..i + 1 + cl]);
-                                            i += 1 + cl;
-                                            continue;
-                                        }
-                                        if c == b'[' {
-                                            in_class = true;
-                                        } else if c == b']' {
-                                            in_class = false;
-                                        } else if c == b'/' && !in_class {
-                                            break;
-                                        }
-                                        if c == b'\n' {
-                                            line += 1;
-                                        }
-                                        let cl = utf8_len(c);
-                                        s.push_str(&src[i..i + cl]);
-                                        i += cl;
-                                    }
-                                    if i < b.len() {
-                                        s.push('/');
-                                        i += 1;
-                                    }
-                                    // Regex flags (imxounse…).
-                                    while i < b.len() && b[i].is_ascii_alphabetic() {
-                                        s.push(b[i] as char);
-                                        i += 1;
-                                    }
-                                    last = b'/';
-                                    continue;
-                                }
-                                b'\n' => line += 1,
-                                _ => {}
-                            }
-                            if depth == 0 {
-                                s.push('}');
-                                i += 1;
-                                break;
-                            }
-                            if !d.is_ascii_whitespace() {
-                                last = d;
-                            }
-                            let cl = utf8_len(d);
-                            s.push_str(&src[i..i + cl]);
-                            i += cl;
-                        }
+                    // Interpolated code is copied verbatim (the parser re-scans
+                    // it), so a quote inside it does not end the string.
+                    if dq && ch == b'#' && b.get(i + 1) == Some(&b'{') {
+                        let end = interpolation_end(b, i + 2)
+                            .ok_or_else(|| format!("unterminated string at line {line}"))?;
+                        s.push_str(&src[i..end]);
+                        line += count_lines(&b[i..end]);
+                        i = end;
                         continue;
                     }
                     if ch == b'\n' {
@@ -807,6 +936,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                         // … plus `$?` (last process status), `$$` (pid), `$*`
                         // (ARGV), `$@` (last backtrace), `$<` (ARGF), `$>` (stdout).
                             | b'?' | b'$' | b'*' | b'@' | b'<' | b'>'
+                        // … and `$.` (the last line number read).
+                            | b'.'
                     )
                 {
                     i += 1;
@@ -828,41 +959,17 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             // double-quoted, `%r` is a Regexp, `%s` is a Symbol.
             b'%' if i + 2 < b.len()
                 && matches!(b[i + 1], b'q' | b'Q' | b'r' | b's' | b'x')
-                && !b[i + 2].is_ascii_alphanumeric()
-                && !matches!(b[i + 2], b' ' | b'\t' | b'\n' | b'=')
+                && percent_delim(b[i + 2])
                 && !method_name_pos(&out) =>
             {
                 let letter = b[i + 1];
                 let open = b[i + 2];
-                let close = match open {
-                    b'[' => b']',
-                    b'(' => b')',
-                    b'{' => b'}',
-                    b'<' => b'>',
-                    other => other,
-                };
                 i += 3;
                 let start = i;
-                let mut depth = 1u32;
-                while i < b.len() {
-                    if b[i] == b'\\' && i + 1 < b.len() {
-                        i += 2; // an escaped char is never a delimiter
-                        continue;
-                    }
-                    if b[i] == b'\n' {
-                        line += 1;
-                    }
-                    if b[i] == open && open != close {
-                        depth += 1;
-                    } else if b[i] == close {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                let body = src[start..i.min(b.len())].to_string();
+                // An unterminated literal takes the rest of the input.
+                i = quoted_end(b, start, open, !matches!(letter, b'q' | b's')).unwrap_or(b.len());
+                line += count_lines(&b[start..i]);
+                let body = src[start..i].to_string();
                 i += 1; // consume the closing delimiter
                 let kind = match letter {
                     b'q' => Tok::Str(body, false),
@@ -897,7 +1004,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             // the parser handles them as ordinary array literals.
             b'%' if i + 2 < b.len()
                 && matches!(b[i + 1], b'w' | b'i' | b'W' | b'I')
-                && matches!(b[i + 2], b'[' | b'(' | b'{' | b'<' | b'|')
+                && percent_delim(b[i + 2])
                 && !method_name_pos(&out) =>
             {
                 let symbols = matches!(b[i + 1], b'i' | b'I');
@@ -905,39 +1012,13 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 // double-quoted string; the lowercase ones are literal.
                 let interp = matches!(b[i + 1], b'W' | b'I');
                 let open = b[i + 2];
-                let close = match open {
-                    b'[' => b']',
-                    b'(' => b')',
-                    b'{' => b'}',
-                    b'<' => b'>',
-                    other => other,
-                };
+                let close = closing_delim(open);
                 i += 3;
                 let start = i;
-                let mut depth = 1u32;
-                while i < b.len() {
-                    if b[i] == b'\\' && i + 1 < b.len() {
-                        // An escaped character never delimits or nests.
-                        if b[i + 1] == b'\n' {
-                            line += 1;
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    if b[i] == b'\n' {
-                        line += 1;
-                    }
-                    if b[i] == open && open != close {
-                        depth += 1;
-                    } else if b[i] == close {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                let body = &src[start..i.min(b.len())];
+                // An unterminated literal takes the rest of the input.
+                i = quoted_end(b, start, open, interp).unwrap_or(b.len());
+                line += count_lines(&b[start..i]);
+                let body = &src[start..i];
                 i += 1; // consume the closing delimiter
                 let words = percent_words(body, interp, open, close);
                 out.push(Token {
@@ -970,45 +1051,23 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     space: false,
                 });
             }
-            // Bare `%(…)` / `%{…}` / `%[…]` / `%<…>` — a double-quoted string
+            // Bare `%(…)` / `%{…}` / `%|…|` — a double-quoted string
             // (same as `%Q`). Only in value / command-argument position (see
             // `percent_string_start`), so the binary modulo operator (`a % b`,
             // `10 %(3)`, `v % 3`) is left to the operator arm. Requires the
             // delimiter immediately after `%` (a space means modulo).
             b'%' if i + 1 < b.len()
-                && matches!(b[i + 1], b'(' | b'{' | b'[' | b'<')
+                && percent_delim(b[i + 1])
                 && percent_string_start(&out, sp)
                 && !method_name_pos(&out) =>
             {
                 let open = b[i + 1];
-                let close = match open {
-                    b'[' => b']',
-                    b'(' => b')',
-                    b'{' => b'}',
-                    _ => b'>',
-                };
                 i += 2;
                 let start = i;
-                let mut depth = 1u32;
-                while i < b.len() {
-                    if b[i] == b'\\' && i + 1 < b.len() {
-                        i += 2; // an escaped char is never a delimiter
-                        continue;
-                    }
-                    if b[i] == b'\n' {
-                        line += 1;
-                    }
-                    if b[i] == open && open != close {
-                        depth += 1;
-                    } else if b[i] == close {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                let body = src[start..i.min(b.len())].to_string();
+                // An unterminated literal takes the rest of the input.
+                i = quoted_end(b, start, open, true).unwrap_or(b.len());
+                line += count_lines(&b[start..i]);
+                let body = src[start..i].to_string();
                 i += 1; // consume the closing delimiter
                 out.push(Token {
                     kind: Tok::Str(body, true),
@@ -1081,40 +1140,13 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     // A `#{ … }` in a double-quoted symbol is interpolation: copy it
                     // verbatim (braces balanced, nested string literals skipped so an
                     // inner quote doesn't end us) for the parser to re-scan.
-                    if quote == b'"' && b[i] == b'#' && i + 1 < b.len() && b[i + 1] == b'{' {
+                    if quote == b'"' && b[i] == b'#' && b.get(i + 1) == Some(&b'{') {
                         has_interp = true;
-                        bytes.push(b'#');
-                        bytes.push(b'{');
-                        i += 2;
-                        let mut depth = 1u32;
-                        while i < b.len() && depth > 0 {
-                            match b[i] {
-                                b'{' => depth += 1,
-                                b'}' => depth -= 1,
-                                q @ (b'"' | b'\'') => {
-                                    bytes.push(q);
-                                    i += 1;
-                                    while i < b.len() && b[i] != q {
-                                        if b[i] == b'\\' && i + 1 < b.len() {
-                                            bytes.push(b[i]);
-                                            bytes.push(b[i + 1]);
-                                            i += 2;
-                                            continue;
-                                        }
-                                        bytes.push(b[i]);
-                                        i += 1;
-                                    }
-                                    if i < b.len() {
-                                        bytes.push(q);
-                                        i += 1;
-                                    }
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                            bytes.push(b[i]);
-                            i += 1;
-                        }
+                        let end = interpolation_end(b, i + 2)
+                            .ok_or_else(|| format!("unterminated string at line {line}"))?;
+                        bytes.extend_from_slice(&b[i..end]);
+                        line += count_lines(&b[i..end]);
+                        i = end;
                         continue;
                     }
                     if quote == b'"' && b[i] == b'\\' && i + 1 < b.len() {
@@ -1271,21 +1303,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     // `#{ … }` interpolation — copy the whole expression through
                     // (balanced braces) so a `/`, `[`, etc. inside it does not end
                     // the regex or toggle a char class. The compiler evaluates it.
-                    if ch == b'#' && i + 1 < b.len() && b[i + 1] == b'{' {
-                        pat.push_str("#{");
-                        i += 2;
-                        let mut depth = 1;
-                        while i < b.len() && depth > 0 {
-                            match b[i] {
-                                b'{' => depth += 1,
-                                b'}' => depth -= 1,
-                                b'\n' => line += 1,
-                                _ => {}
-                            }
-                            let cl = utf8_len(b[i]);
-                            pat.push_str(&src[i..i + cl]);
-                            i += cl;
-                        }
+                    if ch == b'#' && b.get(i + 1) == Some(&b'{') {
+                        let end = interpolation_end(b, i + 2)
+                            .ok_or_else(|| format!("unterminated regexp at line {line}"))?;
+                        pat.push_str(&src[i..end]);
+                        line += count_lines(&b[i..end]);
+                        i = end;
                         continue;
                     }
                     match ch {
@@ -1335,8 +1358,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 if quote.is_some() {
                     j += 1;
                 }
+                // A quoted delimiter is everything up to its closing quote
+                // (`<<'.,.,'`, `<<~"end;"`); a bare one is an identifier.
                 let delim_start = j;
-                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                while j < b.len()
+                    && quote.map_or_else(|| ident_byte(b[j]), |q| b[j] != q && b[j] != b'\n')
+                {
                     j += 1;
                 }
                 let delim = src[delim_start..j].to_string();
@@ -1625,7 +1652,16 @@ fn percent_words(body: &str, interp: bool, open: u8, close: u8) -> Vec<String> {
     let mut in_word = false;
     let mut chars = body.chars();
     while let Some(c) = chars.next() {
-        if c == '\\' {
+        let at = body.len() - chars.as_str().len() - c.len_utf8();
+        // Interpolated code is one piece of its word, spaces and all.
+        let code = (interp && body[at..].starts_with("#{"))
+            .then(|| interpolation_end(body.as_bytes(), at + 2))
+            .flatten();
+        if let Some(end) = code {
+            in_word = true;
+            cur.push_str(&body[at..end]);
+            chars = body[end..].chars();
+        } else if c == '\\' {
             in_word = true;
             match chars.next() {
                 Some(n) if n.is_whitespace() => cur.push(n),

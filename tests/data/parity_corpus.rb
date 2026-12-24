@@ -8942,3 +8942,189 @@ p Marshal.load(Marshal.dump([1, "a"]), ->(o) { o.is_a?(Integer) ? o * 10 : o })
 io = StringIO.new; p Marshal.dump({x: 1}, io).equal?(io); io.rewind; p Marshal.load(io)
 t { Marshal.load("\x04\x08[\x07i\x06") }; t { Marshal.load("\x04\x08@\x06") }; t { Marshal.load("\x04\x08X") }; t { Marshal.load("") }
 t { Marshal.load("\x04\x09i\x06") }; t { Marshal.load("\x04\x08o:\x08Nope\x00") }; t { Marshal.load("\x04\x08S:\x06K\x06:\x06ki\x06") }
+#==#
+# ── syntax the reference stdlib uses: percent literals, interpolated code, heredoc delimiters, line continuation ──
+def t; p yield; rescue Exception => e; puts "#{e.class}: #{e.message}"; end
+t { %w/a b/ + %w"c d" + %i!x y! + [%|q"r|, %!z!] }
+t { %W[a#{1 + 1} b\ c #{[1, 2].join " "}] }
+t { "#{"}"}#{'{'} #{ {a: 1}.map { |k,v| "#{k}}" }.join } #{%w[a }].size} #{?"} #{[1].first; 2}" }
+t { "a#{"b".sub(/["}]/, '')}c#{ # comment }
+ 1}" }
+t { :"s#{"}"}t" }; t { /a#{"}"}b/ }
+puts <<~";;;", "after"
+  hi #{"there"}
+;;;
+puts <<'.,.,'
+raw #{x}
+.,.,
+puts <<eos
+lower
+eos
+sh = [1]; e = 2; p sh <<e
+y = [3, 4]
+  .map { _1 * 2 }
+  # comment
+  &.sum
+z = true
+  && false
+  || :last
+p y, z
+t { true and
+   false }
+t { v = if true
+  then 1
+  else 2 end; v }
+t { case 5
+  when 1..3
+  then :a
+  when 4..6,
+       9
+  then :b end }
+t { cond = true; cond ? 1
+  : 2 }
+t { r = 1..; r2 = (1..
+ ); [r, r2] }
+def ==(o)
+  true
+end
+p({a:
+  1, b: 2})
+#==#
+# ── argument lists without parentheses, bracketed do blocks, parameters, assignment targets ──
+def t; p yield; rescue Exception => e; puts "#{e.class}: #{e.message}"; end
+def r1(*l) = (return *l if l.size > 1; 0)
+def r2; return 1, *[2, 3], 4; end
+def r4; block_given? or return :no, *[1]; yield(1, k: 2); end
+def r5; return *[7]; end
+def r7; yield 1, k: 2; end
+t { [r1(1, 2), r1, r2, r4, r4 { |x, k:| [x, k] }, r5, r7 { |x, k:| [x, k] }] }
+t { [1, 2].each { |x| break *[x, 9] } }
+def ix(*a, **k) = [a, k]
+def anon(*, **, &)
+  ix *, **
+end
+t { anon(1, c: 2) }
+class P1; def m(a:, b:) = [a, b]; end
+class P2 < P1; def m(a:, b:)
+  super a:, b:
+end; end
+t { P2.new.m(a: 1, b: 2) }
+def dd(a) = a
+t { dd (([1, 2]).map do |x| x + 1 end) }
+t { dd([1, 2].map do |x| x + 1 end) }
+l = -> a, b = 2, *c, k: 3, **o do [a, b, c, k, o] end
+t { l.(1, 5, 6, k: 7, z: 8) }
+t { [1, a: 2] + ["x" => 1, y: 2] }
+t { () }
+class Foo; attr_accessor :v; end
+f = Foo.new; n = nil
+t { f&.v = 3; n&.v = (raise "no"); f&.v += 2; f&.v ||= 9; [f.v, n&.v] }
+t { a, b = (raise "x" rescue [1, 2]); [a, b] }
+t { a, b = raise("x") rescue [3, 4]; [a, b] }
+t { h = {}; a, b = h[:k] ||= [5, 6]; [a, b, h] }
+t { [[[1, 9], 2]].each { |(k, *), b| p [k, b] } }
+def df(state = _ = nil) = state
+t { df }
+for a, (b, c) in [[1, [2, 3]]] do t { [a, b, c] } end
+for @iv in [1, 2] do end
+t { @iv }
+module Q; end
+def Q::hi(x) = x * 2
+def self::zed; :zed; end
+class << (o = Object.new)
+  def hey = :hey
+end
+t { [Q::hi(3), zed, o.hey] }
+$orig = 1; alias $nick $orig; $nick = 5
+t { [$orig, $nick, "#$nick"] }
+alias $my_err $!
+t { begin; raise "x"; rescue; $my_err.message; end }
+END { puts "END block" }
+at_exit { puts "at_exit" }
+BEGIN { puts "BEGIN block" }
+#==#
+# ── patterns: qualified constants, unbracketed array/hash forms, keyword keys ──
+def t; p yield; rescue Exception => e; puts "#{e.class}: #{e.message}"; end
+module A; B = Struct.new(:x, :y); D = 5; end
+t { case A::B.new(1, 2); in A::B[x, y]; [x, y]; end }
+t { case A::B.new(1, 2); in A::B(x:, y: 2 => k); [x, k]; end }
+t { case A::B.new(1, 2); in A::B; 1; end }
+t { case {return: 1, "s": 2, if: 3}; in {return: Integer => q, s:, if: z}; [q, s, z]; end }
+t { case [1, 2, 3]; in Integer => a, *rest; [a, rest]; end }
+t { case [1, 2, 3]; in [a,]; a; end }
+t { case {n: 1, m: 2}; in n:, m: Integer => mm; [n, mm]; end }
+t { case {n: 1, m: 2}
+  in n:, m:
+   [n, m] end }
+t { case {n: 1}; in {n:} if n > 5; :big; in {n: (0|1) => zz}; zz; end }
+t { {n: 1, m: 2} => {n:, **rest}; [n, rest] }
+t { h = {n: 1, m: 2}; h => n:, m:; [n, m] }
+t { ({a: [1, {b: 2}]} in {a: [_, {b:}]}) && b }
+t { 5 => String }
+#==#
+# ── begin/else: the else body is outside the rescues; rescue lists and targets are any expression ──
+def t; p yield; rescue Exception => e; puts "#{e.class}: #{e.message}"; end
+def els(x)
+  begin
+    raise ArgumentError, "in" if x == 1
+    :body
+  rescue ArgumentError
+    :rescued
+  else
+    raise ArgumentError, "from else" if x == 2
+    :else
+  ensure
+    print "E "
+  end
+end
+t { els(0) }; t { els(1) }; t { els(2) }
+def els2(x); raise "q" if x; rescue; :r; else; :e; ensure; print "e2 "; end
+t { [els2(false), els2(true)] }
+kl = [KeyError, IndexError]; one = TypeError
+t { begin; {}.fetch(1); rescue one, *kl => e; e.class; end }
+t { begin; raise TypeError; rescue one => $gg; $gg.class; end }
+h = {}
+t { begin; raise "e"; rescue => h[:err]; end; h[:err].message }
+t { begin; eval("begin; 1; else; 2; end"); rescue SyntaxError; :se; end }
+#==#
+# ── undef / undef_method / remove_method hide or drop definitions until the class defines them again ──
+def t; p yield; rescue Exception => e; puts "#{e.class}: #{e.message}"; end
+class Base; def a = 1; def b = 2; def c = 3; end
+class Der < Base; undef_method :a; undef b; def c = 9; remove_method :c; end
+t { Der.new.a }; t { Der.new.b }; t { Der.new.c }; t { Der.new.respond_to?(:a) }; t { Der.instance_methods(false) }
+t { Der.method_defined?(:a) }; t { Der.instance_method(:a) }; t { Der.new.method(:b) }; t { Base.new.a }
+class Der; def a = 7; end
+t { Der.new.a }
+def topm = 1
+t { topm }; undef topm; t { topm }
+t { class Der; undef zork; end }; t { class Der; remove_method :b; end }
+class NoI; undef inspect, :to_s; def method_missing(n, *a) = [n, a]; end
+t { NoI.new.to_s(1) }
+class NN; class << self; undef_method :new; def mk = allocate; end; end
+t { NN.new }; t { NN.mk.class }; t { NN.respond_to?(:new) }
+#==#
+# ── super from an override of an Object, Kernel, Module or Class built-in reaches that built-in ──
+def t; p yield; rescue Exception => e; puts "#{e.class}: #{e.message}"; end
+class A
+  def initialize = @a = 1
+  def inspect = "x" + super.sub(/0x\h+/, "")
+  def to_s = "y" + super[0, 4]
+  def respond_to?(n, all = false) = n == :zz || super
+  def ==(o) = super || 5
+  def hash = super.class
+  def instance_variables = super + [1]
+  def send(*a) = super
+  def class = super
+  def freeze = (super; frozen?)
+  def method_missing(n, *) = n == :q ? 1 : super
+  def foo = super
+end
+a = A.new
+p a; puts a
+t { [a.respond_to?(:zz), a.respond_to?(:nn), a.respond_to?(:dup), a == a, (a == 3), a.hash, a.instance_variables, a.send(:q), a.class] }
+t { a.foo }; t { a.freeze }
+class S1; def self.name = "x" + super; def self.to_s = "<" + super + ">"; def self.respond_to?(m, p = false) = m == :zip || super; def self.instance_methods(*) = super(false) + [:zz]; def foo = 1; end
+t { [S1.name, S1.to_s, S1.respond_to?(:zip), S1.respond_to?(:qq), S1.instance_methods] }
+module Loud; def to_s = super.upcase; def ==(o) = o == 1 || super; end
+class T1; include Loud; end
+t { [T1.new.to_s[0, 5], T1.new == 1, T1.new == 2] }

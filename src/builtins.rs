@@ -967,6 +967,7 @@ fn b_setcvar(vm: &mut VM, _: u8) -> Value {
 }
 fn b_getgvar(vm: &mut VM, _: u8) -> Value {
     let name = name_of(&vm.pop());
+    let name = with_host(|h| h.global_target(name));
     // `$@` is `$!.backtrace` (nil while no exception is being handled).
     if name == "@" {
         let bang = with_host(|h| h.get_global("!"));
@@ -983,6 +984,7 @@ fn b_getgvar(vm: &mut VM, _: u8) -> Value {
 fn b_setgvar(vm: &mut VM, _: u8) -> Value {
     let val = vm.pop();
     let name = name_of(&vm.pop());
+    let name = with_host(|h| h.global_target(name));
     with_host(|h| h.set_global(&name, val.clone()));
     val
 }
@@ -1801,6 +1803,11 @@ fn b_sig_redo(vm: &mut VM, _: u8) -> Value {
 
 /// A self/top-level call: a user method if defined, else a Kernel function.
 fn dispatch_call(name: &str, args: &[Value], block: Option<Value>) -> Result<Value, String> {
+    if name == crate::parser::ALIAS_GVAR {
+        let (new, old) = (name_of(&args[0]), name_of(&args[1]));
+        with_host(|h| h.alias_global(new, old));
+        return Ok(Value::Undef);
+    }
     // Inline Rust FFI: the `rust { ... }` desugar emits `__rust_compile(b64,
     // line)`; compile + register the block's exported functions. The base64 body
     // is a Ruby String object, so read it through the host, not `Value::to_str`.
@@ -1853,6 +1860,12 @@ fn dispatch_call(name: &str, args: &[Value], block: Option<Value>) -> Result<Val
     if name == "define_method" && crate::host::is_main(&this) {
         let object = with_host(|h| h.class_ref("Object"));
         return dispatch(&object, "define_method", args, block);
+    }
+    // A top-level `undef m` drops a top-level `def` (a method of Object).
+    if name == "undef_method" && !args.is_empty() && crate::host::is_main(&this) {
+        let object = with_host(|h| h.class_ref("Object"));
+        dispatch(&object, "undef_method", args, block)?;
+        return Ok(Value::Undef);
     }
     // A top-level `include` is main's private singleton method, which includes
     // the modules into Object (eval.c `top_include`).
@@ -1935,10 +1948,9 @@ fn dispatch_call(name: &str, args: &[Value], block: Option<Value>) -> Result<Val
         // Bare `undef :m` (keyword), `undef_method :m`, `remove_method :m` in a
         // class body — drop the named instance method(s). `undef :sym` parses as
         // a plain call, so it arrives here (activesupport, HashWithIndifferentAccess).
-        if matches!(name, "undef" | "undef_method" | "remove_method") && !args.is_empty() {
+        if matches!(name, "undef_method" | "remove_method") && !args.is_empty() {
             for a in args {
-                let m = name_of(a);
-                with_host(|h| h.remove_instance_method(&cls, &m));
+                drop_method(&cls, name, &name_of(a))?;
             }
             return Ok(Value::Undef);
         }
@@ -2009,7 +2021,7 @@ fn dispatch_call(name: &str, args: &[Value], block: Option<Value>) -> Result<Val
         // for instance methods it inherits as a `Class < Module` object (Rails
         // core-ext macros like `delegate`, called bare in a class body). Names
         // that are neither (`puts`, `raise`, …) fall through to Kernel.
-        if name == "new"
+        if matches!(name, "new" | "allocate")
             // Common Module/Class builtin reflection called bare in a class body
             // or method (`self` is the class): `name`/`to_s`/`inspect`. These
             // arrive as calls only when no local shadows them, so routing to the
@@ -2662,7 +2674,41 @@ pub(crate) fn dispatch(
     args: &[Value],
     block: Option<Value>,
 ) -> Result<Value, String> {
-    match dispatch_resolved(recv, name, args, block.clone()) {
+    dispatch_from(recv, name, args, block, false)
+}
+
+/// Run the built-in `name` of `recv` with every user definition of it skipped:
+/// what `super` from an override of an Object/Kernel method reaches, and what an
+/// alias taken of a built-in (`alias old_inspect inspect`) names.
+pub(crate) fn dispatch_native(
+    recv: &Value,
+    name: &str,
+    args: &[Value],
+    block: Option<Value>,
+) -> Result<Value, String> {
+    dispatch_from(recv, name, args, block, true)
+}
+
+/// The NoMethodError of a `super` with nothing above it.
+pub(crate) fn no_superclass_method(recv: &Value, name: &str) -> String {
+    raise_exc_with(
+        "NoMethodError",
+        &format!(
+            "super: no superclass method '{name}' for {}",
+            receiver_phrase(recv)
+        ),
+        &[("receiver", recv.clone())],
+    )
+}
+
+fn dispatch_from(
+    recv: &Value,
+    name: &str,
+    args: &[Value],
+    block: Option<Value>,
+    native: bool,
+) -> Result<Value, String> {
+    match dispatch_resolved(recv, name, args, block.clone(), native) {
         // Every object inherits Kernel's module functions as (private) instance
         // methods, so a call that got past visibility — `self.puts`,
         // `obj.send(:format, ...)` — runs Kernel's. The per-type dispatchers
@@ -2743,6 +2789,7 @@ fn dispatch_resolved(
     name: &str,
     args: &[Value],
     block: Option<Value>,
+    native: bool,
 ) -> Result<Value, String> {
     let keyed = with_host(|h| h.user_keyed_operands(recv, name, args));
     if !keyed.is_empty() {
@@ -2779,13 +2826,20 @@ fn dispatch_resolved(
         /// A written `def` on the class or an ancestor, which beats the universal
         /// fallbacks so a class can override `to_s`/`==`/`inspect`.
         UserMethod,
+        /// A class method (`def self.to_s`) of a class receiver.
+        ClassMethod(String),
         /// Nothing user-defined claims it — fall through to the built-ins.
         Builtin,
+        /// The receiver's class (or one nearer than any definition) `undef`ed it.
+        Undefined,
         /// A method an active `refine` block defines for the receiver's class,
         /// with the refinement class that owns it.
         Refined(Box<crate::host::MethodDef>, String),
     }
     let (owner, cls) = with_host(|h| {
+        if native {
+            return (Owner::Builtin, String::new());
+        }
         if let Some(def) = h.find_singleton_method(recv, name) {
             return (Owner::Singleton(Box::new(def)), String::new());
         }
@@ -2816,6 +2870,14 @@ fn dispatch_resolved(
         if h.classref_name(recv).is_none() && h.find_method_owner(&cls, name).is_some() {
             return (Owner::UserMethod, cls);
         }
+        if h.receiver_undefines(recv, name) {
+            return (Owner::Undefined, cls);
+        }
+        if let Some(c) = h.classref_name(recv) {
+            if h.find_class_method_owner(&c, name).is_some() {
+                return (Owner::ClassMethod(c), cls);
+            }
+        }
         (Owner::Builtin, cls)
     });
     match owner {
@@ -2836,6 +2898,15 @@ fn dispatch_resolved(
             )
         }
         Owner::UserMethod => return call_instance_method(recv.clone(), &cls, name, args, block),
+        Owner::ClassMethod(c) => return dispatch_classref(&c, name, args, block),
+        Owner::Undefined => {
+            if with_host(|h| h.find_method_owner(&cls, "method_missing")).is_none() {
+                return Err(no_method_error(recv, name));
+            }
+            let mut missing = vec![with_host(|h| h.new_symbol(name))];
+            missing.extend_from_slice(args);
+            return call_instance_method(recv.clone(), &cls, "method_missing", &missing, block);
+        }
         Owner::Builtin => {}
     }
     // Past this point no user-written method can claim the call, so it is a
@@ -2904,6 +2975,7 @@ fn dispatch_resolved(
         }
         // Through `inspect_of`, so an element with its own `inspect` renders
         // with it: `[obj].inspect` printed `[#<A>]` where `p [obj]` got it right.
+        "inspect" if native => return Ok(new_str(inspect_default(recv)?)),
         "inspect" => return Ok(new_str(inspect_of(recv)?)),
         "class" => {
             // `Object#class` returns the Class object (a class reference), not
@@ -3550,6 +3622,9 @@ fn dispatch_resolved(
             // also responds; or its `respond_to_missing?` returns true. Built-in
             // receivers stay permissive (their surface is not enumerable here).
             let m = name_of(&args[0]);
+            if with_host(|h| h.receiver_undefines(recv, &m)) {
+                return Ok(Value::Bool(false));
+            }
             if with_host(|h| h.find_singleton_method(recv, &m)).is_some()
                 || with_host(|h| h.find_singleton_define_method(recv, &m)).is_some()
             {
@@ -4059,9 +4134,15 @@ fn dispatch_resolved(
 
     // A class reference (`Foo.new`, `Foo.name`) or a user object.
     if let Some(cls) = with_host(|h| h.classref_name(recv)) {
+        if native {
+            return dispatch_classref(&cls, &format!("\u{1}native:{name}"), args, block);
+        }
         return dispatch_classref(&cls, name, args, block);
     }
     if let Some(cls) = with_host(|h| h.object_class(recv)) {
+        if native {
+            return dispatch_object_native(recv, &cls, name, args, block);
+        }
         return dispatch_object(recv, &cls, name, args, block);
     }
 
@@ -5961,6 +6042,9 @@ fn dispatch_classref(
         | "private_method_defined?"
         | "protected_method_defined?" => {
             let m = name_of(&args[0]);
+            if with_host(|h| h.method_undefined(cls, &m)) {
+                return Ok(Value::Bool(false));
+            }
             if mixin_provides(cls, &m) || struct_provides(cls, &m) {
                 // Built-in mixin methods are public, so only the private query
                 // answers false for one.
@@ -6216,8 +6300,7 @@ fn dispatch_classref(
         // method (activesupport undefs `#with` on immediate classes).
         "undef_method" | "remove_method" => {
             for a in args {
-                let m = name_of(a);
-                with_host(|h| h.remove_instance_method(cls, &m));
+                drop_method(cls, name, &name_of(a))?;
             }
             Ok(with_host(|h| h.class_ref(cls)))
         }
@@ -6860,7 +6943,10 @@ fn dispatch_object(
     }
     // An `alias_method`/`alias` name forwards to its target method.
     if let Some(target) = with_host(|h| h.find_alias(cls, name)) {
-        return dispatch(recv, &target, args, block);
+        return match RubyHost::native_alias_target(&target) {
+            Some(native) => dispatch_native(recv, native, args, block),
+            None => dispatch(recv, &target, args, block),
+        };
     }
     // A native-marker alias inherited from a module (Zeitwerk aliases
     // `zeitwerk_original_require` to native `require` on Kernel): invoke the
@@ -13492,7 +13578,10 @@ pub(crate) fn exception_initialize(exc: &Value, cls: &str, args: &[Value]) -> Re
 
 // The system crypt(3), as MRI calls it: in libSystem on macOS, in libcrypt
 // (libxcrypt) on glibc, in libc itself on musl.
-#[cfg_attr(not(any(target_vendor = "apple", target_env = "musl")), link(name = "crypt"))]
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_env = "musl")),
+    link(name = "crypt")
+)]
 extern "C" {
     fn crypt(
         key: *const std::os::raw::c_char,
@@ -34809,6 +34898,39 @@ fn remap_array_delegate(
 /// every other shape — the `name: value` shorthand for a symbol key, `[...]`
 /// for a cycle, Struct, Set, Range — and re-deriving any of it here would be a
 /// second implementation to keep in step.
+/// `undef_method` / `remove_method` (named by `op`) of `m` on `cls`. Either is a
+/// NameError when there is nothing to drop: `undef` looks through the whole
+/// ancestry, `remove_method` at `cls` alone.
+fn drop_method(cls: &str, op: &str, m: &str) -> Result<(), String> {
+    if op == "undef_method" {
+        let target = with_host(|h| h.class_ref(cls));
+        method_object_or_name_error(&target, m, true)?;
+        with_host(|h| h.undef_instance_method(cls, m));
+        return Ok(());
+    }
+    use crate::host::Visibility::{Private, Protected, Public};
+    let own = with_host(|h| {
+        h.instance_method_names_vis(cls, false, &[Public, Protected, Private])
+            .iter()
+            .any(|n| n == m)
+            || h.attr_access_own(cls, m)
+            || RubyHost::metaclass_attached(cls).is_some_and(|c| h.has_own_class_method(c, m))
+    });
+    if own {
+        with_host(|h| h.remove_instance_method(cls, m));
+        return Ok(());
+    }
+    // A method a built-in class itself has: gone for its instances.
+    if crate::arity_table::lookup(cls, m).is_some() {
+        with_host(|h| h.undef_instance_method(cls, m));
+        return Ok(());
+    }
+    Err(raise_exc(
+        "NameError",
+        &format!("method '{m}' not defined in {cls}"),
+    ))
+}
+
 /// The class of `v` when it is an exception whose class defines its own `to_s`
 /// — the case `Exception#inspect` has to run user code for.
 fn exception_with_own_to_s(v: &Value) -> Option<String> {
@@ -34827,6 +34949,11 @@ pub(crate) fn inspect_of(v: &Value) -> Result<String, String> {
         let s = dispatch(v, "inspect", &[], None)?;
         return Ok(with_host(|h| h.as_str(&s).unwrap_or_default()));
     }
+    inspect_default(v)
+}
+
+/// [`inspect_of`] past the receiver's own `inspect`: the built-in rendering.
+fn inspect_default(v: &Value) -> Result<String, String> {
     if let Some(class) = exception_with_own_to_s(v) {
         // MRI's `exc_inspect` renders `rb_obj_as_string(exc)` — the user's
         // `to_s` — in the shape the host uses for the stored message.

@@ -1600,6 +1600,10 @@ pub struct RubyHost {
     heap: Vec<RObj>,
     frames: Vec<Frame>,
     globals: IndexMap<String, Value>,
+    /// `(class, method)` pairs removed with `undef` / `undef_method`.
+    undefined_methods: HashSet<(String, String)>,
+    /// `alias $new $old`: the variable each aliased global name stands for.
+    global_aliases: HashMap<String, String>,
     /// `$~` of the frame `match_owner` (MRI's per-frame backref svar). Each
     /// method activation has its own; a block shares the one of the frame it
     /// was written in, which is the `frame_id` of the scope it runs in. Other
@@ -2660,6 +2664,8 @@ impl RubyHost {
                 line: 0,
             }],
             globals: IndexMap::new(),
+            undefined_methods: HashSet::new(),
+            global_aliases: HashMap::new(),
             last_match: Value::Undef,
             match_owner: u64::MAX,
             parked_matches: HashMap::new(),
@@ -4843,6 +4849,12 @@ impl RubyHost {
         {
             return true;
         }
+        if match self.classref_name(recv) {
+            Some(cls) if unbound => self.method_undefined(&cls, name),
+            _ => self.receiver_undefines(recv, name),
+        } {
+            return false;
+        }
         match self.resolve_method_shape(recv, name, unbound) {
             // A bound lookup on a CLASS names a class method, but
             // `resolve_method_shape` deliberately falls back to the instance side
@@ -5737,7 +5749,7 @@ impl RubyHost {
     /// methods. Used by both `responds_to` (bare self-calls) and `respond_to?` on
     /// a class receiver — sinatra's `set` DSL branches on `respond_to?("opt=")`.
     pub fn class_responds_to(&self, cls: &str, name: &str) -> bool {
-        name == "new"
+        matches!(name, "new" | "allocate")
             || matches!(
                 name,
                 "name"
@@ -6358,7 +6370,19 @@ impl RubyHost {
     }
     /// Whether global `name` has been assigned — true for one assigned nil.
     pub fn global_defined(&self, name: &str) -> bool {
-        self.globals.contains_key(name)
+        self.globals.contains_key(name) || self.global_aliases.contains_key(name)
+    }
+    /// `alias $new $old`: from now on `$new` is another name of `$old`'s
+    /// variable (`rb_alias_variable`).
+    pub fn alias_global(&mut self, new: String, old: String) {
+        let old = self.global_target(old);
+        if new != old {
+            self.global_aliases.insert(new, old);
+        }
+    }
+    /// The variable global `name` stands for: itself unless aliased.
+    pub fn global_target(&self, name: String) -> String {
+        self.global_aliases.get(&name).cloned().unwrap_or(name)
     }
     pub fn set_ivar(&mut self, name: &str, v: Value) {
         let this = self.current_self();
@@ -6410,6 +6434,12 @@ impl RubyHost {
             .or_insert((false, false));
         e.0 |= reader;
         e.1 |= writer;
+        if reader {
+            self.lift_undef(class, field);
+        }
+        if writer {
+            self.lift_undef(class, &format!("{field}="));
+        }
     }
     /// If `method` is a runtime attribute accessor on `class` or an ancestor,
     /// return `(field, is_writer)`; a trailing `=` selects the writer.
@@ -6495,9 +6525,118 @@ impl RubyHost {
     /// install a shadowing tombstone; removing the own method is enough for the
     /// load-time uses gems make of it).
     pub fn remove_instance_method(&mut self, cls: &str, name: &str) {
-        if let Some(def) = self.classes_mut().get_mut(cls) {
-            def.methods.shift_remove(name);
+        let removed = self
+            .classes_mut()
+            .get_mut(cls)
+            .and_then(|def| def.methods.shift_remove(name));
+        // A hoisted `def` further down the same class body brings it back.
+        if let Some(def) = removed {
+            self.shadowed_defs
+                .insert((cls.to_string(), name.to_string()), def);
         }
+        self.drop_define_method(cls, name);
+        if let Some(attached) = Self::metaclass_attached(cls) {
+            let attached = attached.to_string();
+            self.remove_class_method(&attached, name);
+        }
+        for table in [
+            self.method_aliases.get_mut(cls),
+            self.alias_originals.get_mut(cls),
+        ] {
+            table.and_then(|m| m.shift_remove(name));
+        }
+        if let Some(m) = self.attr_aliases.get_mut(cls) {
+            m.shift_remove(name);
+        }
+        let field = name.strip_suffix('=').unwrap_or(name);
+        if let Some(rw) = self
+            .attr_accessors
+            .get_mut(cls)
+            .and_then(|m| m.get_mut(field))
+        {
+            if field.len() < name.len() {
+                rw.1 = false;
+            } else {
+                rw.0 = false;
+            }
+        }
+    }
+    /// `undef name` in `cls`: instances stop responding to it even where an
+    /// ancestor or a built-in class defines it, until `cls` defines it again.
+    pub fn undef_instance_method(&mut self, cls: &str, name: &str) {
+        self.remove_instance_method(cls, name);
+        if cls == "Object" {
+            self.methods.shift_remove(name);
+        }
+        self.undefined_methods
+            .insert((cls.to_string(), name.to_string()));
+    }
+    /// Whether `cls` itself undefines `name`.
+    fn undefines(&self, cls: &str, name: &str) -> bool {
+        !self.undefined_methods.is_empty()
+            && self
+                .undefined_methods
+                .contains(&(cls.to_string(), name.to_string()))
+    }
+    /// Whether a call of `name` on `recv` meets an `undef` before a definition.
+    pub fn receiver_undefines(&self, recv: &Value, name: &str) -> bool {
+        if self.undefined_methods.is_empty() {
+            return false;
+        }
+        match self.classref_name(recv) {
+            Some(c) => self.class_method_undefined(&c, name),
+            None => {
+                let cls = self
+                    .object_class(recv)
+                    .unwrap_or_else(|| self.class_of(recv));
+                self.method_undefined(&cls, name)
+            }
+        }
+    }
+    /// Whether an attr accessor (or an alias of one) `name` is declared by
+    /// `cls` itself.
+    pub fn attr_access_own(&self, cls: &str, name: &str) -> bool {
+        let field = name.strip_suffix('=').unwrap_or(name);
+        self.attr_accessors
+            .get(cls)
+            .and_then(|m| m.get(field))
+            .is_some_and(|(r, w)| if field.len() < name.len() { *w } else { *r })
+            || self
+                .attr_aliases
+                .get(cls)
+                .is_some_and(|m| m.contains_key(name))
+    }
+    /// [`Self::method_undefined`] for a class method: `class << self; undef_method
+    /// :new; end` on `cls` or a superclass that nothing nearer redefines.
+    pub fn class_method_undefined(&self, cls: &str, name: &str) -> bool {
+        if self.undefined_methods.is_empty() {
+            return false;
+        }
+        for c in self.class_ancestry(cls) {
+            if self.undefines(&format!("#<Class:{c}>"), name) {
+                return true;
+            }
+            if self.has_own_class_method(&c, name) {
+                return false;
+            }
+        }
+        false
+    }
+    /// Whether an instance of `cls` has lost `name` to an `undef` nearer in its
+    /// ancestry than any definition.
+    pub fn method_undefined(&self, cls: &str, name: &str) -> bool {
+        if self.undefined_methods.is_empty() {
+            return false;
+        }
+        for c in self.class_ancestry(cls) {
+            if self.undefines(&c, name) {
+                return true;
+            }
+            if self.has_own_method(&c, name) || self.has_own_define_method(&c, name) {
+                return false;
+            }
+        }
+        false
     }
     /// Drop a class method (`def self.m`) so a later `singleton_class.define_method`
     /// redefinition wins over it — the two are the same singleton method in MRI,
@@ -7252,6 +7391,7 @@ impl RubyHost {
     pub fn add_instance_method(&mut self, class: &str, name: &str, def: MethodDef) {
         // A `def` replaces a `define_method` of the same name on this class.
         self.drop_define_method(class, name);
+        self.lift_undef(class, name);
         self.shadowed_defs
             .remove(&(class.to_string(), name.to_string()));
         self.classes
@@ -7259,6 +7399,13 @@ impl RubyHost {
             .or_default()
             .methods
             .insert(name.to_string(), def);
+    }
+    /// A new definition of `name` in `class` ends an earlier `undef` of it.
+    fn lift_undef(&mut self, class: &str, name: &str) {
+        if self.undefines(class, name) {
+            self.undefined_methods
+                .remove(&(class.to_string(), name.to_string()));
+        }
     }
     fn drop_define_method(&mut self, class: &str, name: &str) {
         if let Some(m) = self.define_methods.get_mut(class) {
@@ -7271,6 +7418,7 @@ impl RubyHost {
     /// so which of the two is newer is decided here, in source order.)
     pub fn reassert_hoisted_def(&mut self, class: &str, name: &str) {
         let key = (class.to_string(), name.to_string());
+        self.lift_undef(class, name);
         if let Some(def) = self.shadowed_defs.remove(&key) {
             self.drop_define_method(class, name);
             if let Some(c) = self.classes.get_mut(class) {
@@ -7292,6 +7440,7 @@ impl RubyHost {
             self.shadowed_defs
                 .insert((class.to_string(), name.to_string()), def);
         }
+        self.lift_undef(class, name);
         self.define_methods
             .entry(class.to_string())
             .or_default()
@@ -7319,6 +7468,9 @@ impl RubyHost {
         for c in self.class_ancestry(class) {
             if let Some(p) = self.define_methods.get(&c).and_then(|m| m.get(name)) {
                 return Some(p.clone());
+            }
+            if self.undefines(&c, name) {
+                return None;
             }
         }
         None
@@ -8523,6 +8675,9 @@ impl RubyHost {
                 }
                 if let Some(m) = def.methods.get(method) {
                     return Some((m.clone(), name.clone()));
+                }
+                if self.undefines(&name, method) {
+                    return None;
                 }
                 // An `alias`/`alias_method` on this class resolves to its target
                 // method (activesupport's `alias :cattr_accessor :mattr_accessor`
@@ -13761,21 +13916,7 @@ pub fn call_super_blk(
                 .unwrap_or(false);
             return Ok(Value::Bool(ans));
         }
-        // `super` from a user override of `respond_to?` (`name == :x || super`):
-        // the default `Object#respond_to?` reports whether the object actually
-        // has the named method. Compute directly to avoid re-entering the override.
-        if method == "respond_to?" {
-            let args = explicit_args.clone().unwrap_or_else(|| cur_args.clone());
-            let mname = args
-                .first()
-                .map(|a| with_host(|h| h.to_s(a)))
-                .unwrap_or_default();
-            let cls = with_host(|h| h.class_of(&self_obj));
-            let ans = with_host(|h| {
-                h.is_method_defined(&cls, &mname) || h.attr_access(&cls, &mname).is_some()
-            });
-            return Ok(Value::Bool(ans));
-        }
+
         // `super` from a `method_missing` override: the default `BasicObject#
         // method_missing` raises NoMethodError for the unhandled name. A
         // `Delegator#method_missing` calls `super` when the wrapped object does
@@ -13916,7 +14057,25 @@ pub fn call_super_blk(
         ) {
             return Ok(self_obj.clone());
         }
-        return Err(format!("super: no superclass method '{method}'"));
+        // `super` from an override of a method every object has (`inspect`,
+        // `to_s`, `==`, `hash`, `respond_to?`, `freeze`, …) reaches the native
+        // one of `Object`/`Kernel` (for a class receiver, of `Module`/`Class`).
+        if with_host(|h| {
+            h.object_class(&self_obj).is_some() || h.classref_name(&self_obj).is_some()
+        }) {
+            let args = explicit_args.clone().unwrap_or_else(|| cur_args.clone());
+            let block = match block_override.clone() {
+                Some(b) => Some(b),
+                None => with_host(|h| h.cur_scope().block.clone()),
+            };
+            match crate::builtins::dispatch_native(&self_obj, &method, &args, block) {
+                Err(e) if e.starts_with(&format!("undefined method '{method}' for ")) => {
+                    with_host(|h| h.take_pending_exc());
+                }
+                r => return r,
+            }
+        }
+        return Err(crate::builtins::no_superclass_method(&self_obj, &method));
     };
     let args = explicit_args.unwrap_or(cur_args);
     // A `super { … }` block overrides; otherwise forward the current block.

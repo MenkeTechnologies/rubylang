@@ -105,7 +105,12 @@ pub struct Parser {
     /// `it` then resolves to it, unless a real local named `it` is in scope
     /// (MRI precedence — see `RubyHost::get_local`).
     it_stack: Vec<bool>,
+    /// The bodies of the program's `BEGIN { … }` blocks.
+    begin_blocks: Vec<Stmt>,
 }
+
+/// The call `alias $new $old` compiles to; no source identifier can spell it.
+pub(crate) const ALIAS_GVAR: &str = "alias $";
 
 /// Parse a full program. Inline `rust { ... }` FFI blocks are desugared to
 /// `__rust_compile(...)` calls before lexing.
@@ -121,8 +126,13 @@ pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
         no_rescue_mod: false,
         nparam_stack: Vec::new(),
         it_stack: Vec::new(),
+        begin_blocks: Vec::new(),
     };
-    p.program()
+    let program = p.program()?;
+    // `BEGIN { … }` bodies run first, in the order written.
+    let mut out = p.begin_blocks;
+    out.extend(program);
+    Ok(out)
 }
 
 impl Parser {
@@ -284,7 +294,8 @@ impl Parser {
             let rhs = self.multi_value()?;
             return Ok(Expr::Assign(Box::new(lhs), Box::new(rhs)));
         }
-        Ok(lhs)
+        // `a, b = cache[k] ||= compute`
+        self.assign_tail(lhs)
     }
 
     /// The target after a `*` in a parallel assignment. A bare `*` with no name
@@ -333,9 +344,37 @@ impl Parser {
         }
     }
 
+    /// `BEGIN { … }` (set aside to run before the program) or `END { … }` (an
+    /// `at_exit` handler), when one is next.
+    fn program_block(&mut self) -> Result<Option<Expr>, String> {
+        let opens_block = matches!(self.toks.get(self.pos + 1).map(|t| &t.kind),
+            Some(Tok::Op(o)) if o == "{");
+        let at_start = match self.peek() {
+            Tok::Const(name) if opens_block && name == "BEGIN" => true,
+            Tok::Const(name) if opens_block && name == "END" => false,
+            _ => return Ok(None),
+        };
+        self.advance();
+        let block = self.maybe_block()?;
+        if at_start {
+            self.begin_blocks
+                .extend(block.into_iter().flat_map(|b| b.body));
+            return Ok(Some(Expr::Nil));
+        }
+        Ok(Some(Expr::Call {
+            recv: None,
+            name: "at_exit".to_string(),
+            args: vec![],
+            block,
+        }))
+    }
+
     /// A statement is an expression optionally followed by a trailing modifier
     /// (`expr if cond`, `expr while cond`, …).
     fn statement(&mut self) -> Result<Expr, String> {
+        if let Some(e) = self.program_block()? {
+            return Ok(e);
+        }
         // A leading `*` begins a parallel assignment whose first target is a
         // splat (`*x, y = 1, 2, 3` or `*x = 1, 2`); `expr()` cannot start with `*`.
         let leading_splat = self.is_op("*");
@@ -389,6 +428,22 @@ impl Parser {
             let mut values = vec![self.multi_value()?];
             while self.eat_op(",") {
                 values.push(self.multi_value()?);
+            }
+            // `a, b = risky rescue [1, 2]` guards the values, not the assignment.
+            if self.eat_kw("rescue") {
+                let value = match values.len() {
+                    1 if !matches!(values[0], Expr::Splat(_)) => values.remove(0),
+                    _ => Expr::Array(values),
+                };
+                values = vec![Expr::Begin {
+                    body: vec![value.into()],
+                    rescues: vec![Rescue {
+                        classes: vec![],
+                        splat: None,
+                        body: vec![self.ternary()?.into()],
+                    }],
+                    ensure: None,
+                }];
             }
             e = Expr::MultiAssign { targets, values };
         }
@@ -582,8 +637,31 @@ impl Parser {
                 hi: Some(Box::new(Self::rebind_assign(*h, make))),
                 exclusive,
             },
+            // `a&.b = v` / `a&.b ||= v`: the assignment belongs to the call the
+            // safe navigation guards, so neither it nor `v` runs on nil.
+            Expr::If {
+                cond,
+                then,
+                elifs,
+                els: Some(mut els),
+            } if els.len() == 1 && Self::is_safe_nav(&cond) => {
+                let call = els.remove(0);
+                Expr::If {
+                    cond,
+                    then,
+                    elifs,
+                    els: Some(vec![make(call.expr).into()]),
+                }
+            }
             other => make(other),
         }
+    }
+
+    /// Whether `cond` is the nil test `postfix_chain` desugars `a&.b` to.
+    fn is_safe_nav(cond: &Expr) -> bool {
+        matches!(cond, Expr::Call { recv: Some(r), name, .. } if name == "nil?"
+            && matches!(&**r, Expr::Assign(t, _)
+                if matches!(&**t, Expr::Var(VarKind::Local, n) if n.starts_with("__safenav"))))
     }
 
     /// Low-precedence keyword operators `and` / `or` / `not`. `not` binds tighter
@@ -625,7 +703,7 @@ impl Parser {
         // `subj => pattern`: rightward assignment. Desugars to a `case/in` with a
         // single clause and no `else`, so a non-match raises NoMatchingPatternError.
         if self.eat_op("=>") {
-            let pattern = self.parse_pattern()?;
+            let pattern = self.parse_top_pattern()?;
             return Ok(Expr::CaseIn {
                 subject: Box::new(subj),
                 clauses: vec![InClause {
@@ -641,7 +719,7 @@ impl Parser {
         // MRI).
         if self.is_kw("in") {
             self.advance();
-            let pattern = self.parse_pattern()?;
+            let pattern = self.parse_top_pattern()?;
             return Ok(Expr::CaseIn {
                 subject: Box::new(subj),
                 clauses: vec![InClause {
@@ -693,6 +771,7 @@ impl Parser {
             // `c ? @g = g : @g`, `c ? 1 : x = 2`).
             let then = self.ternary()?;
             let then = self.assign_tail(then)?;
+            self.skip_nl();
             self.expect_op(":")?;
             let els = self.ternary()?;
             let els = self.assign_tail(els)?;
@@ -780,8 +859,7 @@ impl Parser {
         matches!(self.peek(), Tok::Newline | Tok::Semicolon | Tok::Eof)
             || matches!(self.peek(), Tok::Op(o)
                 if matches!(o.as_str(), "]" | ")" | "}" | ","))
-            || matches!(self.peek(), Tok::Keyword(k)
-                if matches!(k.as_str(), "then" | "do" | "end"))
+            || matches!(self.peek(), Tok::Keyword(k) if Self::closes_expr(k))
     }
 
     /// Binding power of a binary operator token, or None if not a binary op.
@@ -943,15 +1021,17 @@ impl Parser {
                 // `D[x: 1]` passes keyword arguments as a call does.
                 let mut kwargs = Vec::new();
                 let mut kwsplats = Vec::new();
-                if !self.is_op("]") {
-                    self.index_arg_into(&mut idx, &mut kwargs, &mut kwsplats)?;
-                    self.skip_nl();
-                    while self.eat_op(",") {
-                        self.skip_nl();
-                        self.index_arg_into(&mut idx, &mut kwargs, &mut kwsplats)?;
-                        self.skip_nl();
+                self.bracketed(|p| {
+                    while !p.is_op("]") {
+                        p.index_arg_into(&mut idx, &mut kwargs, &mut kwsplats)?;
+                        p.skip_nl();
+                        if !p.eat_op(",") {
+                            break;
+                        }
+                        p.skip_nl();
                     }
-                }
+                    Ok(())
+                })?;
                 Self::push_trailing_kwargs(&mut idx, kwargs, kwsplats);
                 self.expect_op("]")?;
                 e = Expr::Index(Box::new(e), idx);
@@ -1059,20 +1139,18 @@ impl Parser {
             // A newline right after `(`, after each `,`, or before `)` is
             // insignificant inside a call-arg paren (multi-line arg lists). A
             // trailing comma before `)` is allowed.
-            self.skip_nl();
-            if !self.is_op(")") {
-                self.arg_or_amp(&mut args, &mut amp_block, &mut kwargs, &mut kwsplats)?;
-                self.skip_nl();
-                while self.eat_op(",") {
-                    self.skip_nl();
-                    if self.is_op(")") {
+            self.bracketed(|p| {
+                p.skip_nl();
+                while !p.is_op(")") {
+                    p.arg_or_amp(&mut args, &mut amp_block, &mut kwargs, &mut kwsplats)?;
+                    p.skip_nl();
+                    if !p.eat_op(",") {
                         break;
                     }
-                    self.arg_or_amp(&mut args, &mut amp_block, &mut kwargs, &mut kwsplats)?;
-                    self.skip_nl();
+                    p.skip_nl();
                 }
-            }
-            self.expect_op(")")?;
+                p.expect_op(")")
+            })?;
         }
         Self::push_trailing_kwargs(&mut args, kwargs, kwsplats);
         let block = self.maybe_block()?.or(amp_block);
@@ -1217,7 +1295,7 @@ impl Parser {
         // 3.2): re-spread the anonymous `**` param the enclosing def captured.
         if self.is_op("**") {
             self.advance();
-            if self.is_op(")") || self.is_op(",") {
+            if self.arg_list_ends() {
                 kwsplats.push(Expr::Var(VarKind::Local, "**".into()));
             } else {
                 kwsplats.push(self.arg()?);
@@ -1251,7 +1329,7 @@ impl Parser {
         // (`foo(*)`) forwards the anonymous splat parameter.
         if self.is_op("*") {
             self.advance();
-            if self.is_op(")") || self.is_op(",") || matches!(self.peek(), Tok::Newline) {
+            if self.arg_list_ends() {
                 args.push(Expr::Splat(Box::new(Expr::Var(VarKind::Local, "*".into()))));
                 return Ok(());
             }
@@ -1261,7 +1339,7 @@ impl Parser {
         if self.is_op("&") {
             self.advance(); // &
                             // A bare `&` (`foo(&)`) forwards the anonymous block param.
-            if self.is_op(")") || self.is_op(",") || matches!(self.peek(), Tok::Newline) {
+            if self.arg_list_ends() {
                 *amp_block = Some(Block {
                     params: vec![],
                     splat: None,
@@ -1751,10 +1829,7 @@ impl Parser {
         let mut nested: Vec<Expr> = Vec::new();
         loop {
             if self.eat_op("*") {
-                targets.push(Expr::Splat(Box::new(Expr::Var(
-                    VarKind::Local,
-                    self.ident_name()?,
-                ))));
+                targets.push(self.splat_target()?);
             } else if self.is_op("(") {
                 let (inner_temp, inner_assigns) = self.destructure_param()?;
                 targets.push(Expr::Var(VarKind::Local, inner_temp));
@@ -1892,10 +1967,13 @@ impl Parser {
                     "Array" | "Integer" | "Float" | "String" | "Hash" | "Rational" | "Complex"
                 ) && self.cur_space()
                     && self.starts_command_arg()
+                    || (self.cur_space() && matches!(self.peek(), Tok::Str(..)))
                 {
                     // A capitalized Kernel conversion method called command-style
                     // without parens (`Array options[:x]`, `Integer str`): a call,
                     // not a constant read (rack-protection: `Array options[:except]`).
+                    // A String can only follow any other constant as its argument
+                    // (mkmf: `MAIN_DOES_NOTHING "t"`).
                     let mut args = Vec::new();
                     let mut amp_block = None;
                     let mut kwargs: Vec<(Expr, Expr)> = Vec::new();
@@ -1925,17 +2003,21 @@ impl Parser {
                 let saved_resc = self.no_rescue_mod;
                 self.no_pattern = false;
                 self.no_rescue_mod = false;
-                let mut stmts: Vec<Stmt> = vec![self.statement()?.into()];
-                self.skip_terms();
-                while !self.is_op(")") {
-                    stmts.push(self.statement()?.into());
-                    self.skip_terms();
-                }
+                let mut stmts: Vec<Stmt> = Vec::new();
+                self.bracketed(|p| {
+                    while !p.is_op(")") {
+                        stmts.push(p.statement()?.into());
+                        p.skip_terms();
+                    }
+                    Ok(())
+                })?;
                 self.no_pattern = saved;
                 self.no_rescue_mod = saved_resc;
                 self.expect_op(")")?;
                 if stmts.len() == 1 {
                     Ok(stmts.pop().unwrap().expr)
+                } else if stmts.is_empty() {
+                    Ok(Expr::Nil)
                 } else {
                     Ok(Expr::Begin {
                         body: stmts,
@@ -2146,6 +2228,7 @@ impl Parser {
             "class" => self.class_expr(),
             "module" => self.module_expr(),
             "alias" => self.alias_expr(),
+            "undef" => self.undef_expr(),
             "return" => {
                 self.advance();
                 Ok(Expr::Return(self.opt_value()?))
@@ -2168,14 +2251,10 @@ impl Parser {
             }
             "yield" => {
                 self.advance();
-                let (args, _) = if self.is_op("(") {
+                let (args, _) = if self.is_op("(") && !self.cur_space() {
                     self.call_tail()?
                 } else if self.cur_space() && self.starts_command_arg() {
-                    let mut a = vec![self.arg()?];
-                    while self.eat_op(",") {
-                        a.push(self.arg()?);
-                    }
-                    (a, None)
+                    (self.bare_args()?, None)
                 } else {
                     (vec![], None)
                 };
@@ -2212,18 +2291,10 @@ impl Parser {
             }
             "begin" => {
                 self.advance();
-                let mut body = self.body_until(&["rescue", "else", "ensure", "end"])?;
+                let body = self.body_until(&["rescue", "else", "ensure", "end"])?;
                 let (rescues, els, ensure) = self.rescue_tail()?;
                 self.expect_kw("end")?;
-                // `else` runs after the body when it raised nothing (appended).
-                if let Some(e) = els {
-                    body.extend(e);
-                }
-                Ok(Expr::Begin {
-                    body,
-                    rescues,
-                    ensure,
-                })
+                Ok(self.begin_expr(body, rescues, els, ensure))
             }
             other => Err(format!(
                 "line {}: unexpected keyword '{}'",
@@ -2234,9 +2305,8 @@ impl Parser {
     }
 
     fn opt_value(&mut self) -> Result<Option<Box<Expr>>, String> {
-        if matches!(self.peek(), Tok::Newline | Tok::Semicolon | Tok::Eof)
-            || matches!(self.peek(), Tok::Op(o) if matches!(o.as_str(), "}" | ")" | "]"))
-            || self.is_kw("end")
+        if self.arg_list_ends()
+            || self.is_op(":")
             || self.is_kw("if")
             || self.is_kw("unless")
             || self.is_kw("while")
@@ -2244,18 +2314,35 @@ impl Parser {
         {
             Ok(None)
         } else {
-            // `return a, b, c` / `break x, y` yields an Array of the values.
-            let first = self.expr()?;
-            if self.is_op(",") {
-                let mut items = vec![first];
-                while self.eat_op(",") {
-                    items.push(self.arg()?);
+            // `return a, b, c` / `break x, y` / `return *list` yields an Array
+            // of the values; `return k: v` a Hash.
+            let mut items = self.bare_args()?;
+            Ok(Some(Box::new(match items.pop() {
+                Some(Expr::KwArgs(h)) if items.is_empty() => *h,
+                Some(only) if items.is_empty() && !matches!(only, Expr::Splat(_)) => only,
+                Some(Expr::KwArgs(h)) => {
+                    items.push(*h);
+                    Expr::Array(items)
                 }
-                Ok(Some(Box::new(Expr::Array(items))))
-            } else {
-                Ok(Some(Box::new(first)))
-            }
+                last => {
+                    items.extend(last);
+                    Expr::Array(items)
+                }
+            })))
         }
+    }
+
+    /// The unparenthesized argument list of `yield` / `return` / `break` /
+    /// `next`, keyword arguments collected last.
+    fn bare_args(&mut self) -> Result<Vec<Expr>, String> {
+        let (mut args, mut amp) = (Vec::new(), None);
+        let (mut kwargs, mut kwsplats) = (Vec::new(), Vec::new());
+        self.arg_or_amp(&mut args, &mut amp, &mut kwargs, &mut kwsplats)?;
+        while self.eat_op(",") {
+            self.arg_or_amp(&mut args, &mut amp, &mut kwargs, &mut kwsplats)?;
+        }
+        Self::push_trailing_kwargs(&mut args, kwargs, kwsplats);
+        Ok(args)
     }
 
     fn if_expr(&mut self, negate: bool) -> Result<Expr, String> {
@@ -2264,13 +2351,13 @@ impl Parser {
         if negate {
             cond = Expr::Unary(UnOp::Not, Box::new(cond));
         }
-        self.eat_kw("then");
+        self.eat_then();
         self.eat_op(":");
         let then = self.body_until(&["elsif", "else", "end"])?;
         let mut elifs = Vec::new();
         while self.eat_kw("elsif") {
             let c = self.expr()?;
-            self.eat_kw("then");
+            self.eat_then();
             let b = self.body_until(&["elsif", "else", "end"])?;
             elifs.push((c, b));
         }
@@ -2315,9 +2402,9 @@ impl Parser {
 
     fn for_expr(&mut self) -> Result<Expr, String> {
         self.advance();
-        let mut names = vec![self.ident_name()?];
+        let mut targets = vec![self.masgn_target()?];
         while self.eat_op(",") {
-            names.push(self.ident_name()?);
+            targets.push(self.masgn_target()?);
         }
         self.expect_kw("in")?;
         let iter = self.cond_expr()?;
@@ -2329,22 +2416,25 @@ impl Parser {
         // the enclosing scope. Bind the element to a hidden name and prepend the
         // parallel assignment; `for`'s body-local pre-declaration then covers
         // `k`/`v` the same way it covers any other body local.
-        let var = if names.len() == 1 {
-            names.pop().unwrap()
-        } else {
-            self.tmp += 1;
-            let hidden = format!("__forelem{}__", self.tmp);
-            body.insert(
-                0,
-                Stmt::from(Expr::MultiAssign {
-                    targets: names
-                        .into_iter()
-                        .map(|n| Expr::Var(VarKind::Local, n))
-                        .collect(),
-                    values: vec![Expr::Var(VarKind::Local, hidden.clone())],
-                }),
-            );
-            hidden
+        let var = match targets.as_slice() {
+            [Expr::Var(VarKind::Local, name)] => name.clone(),
+            _ => {
+                self.tmp += 1;
+                let hidden = format!("__forelem{}__", self.tmp);
+                let elem = Expr::Var(VarKind::Local, hidden.clone());
+                // `for @x in …` assigns the element whole; several targets
+                // destructure it.
+                let bind = if targets.len() == 1 && !matches!(targets[0], Expr::Array(_)) {
+                    Expr::Assign(Box::new(targets.remove(0)), Box::new(elem))
+                } else {
+                    Expr::MultiAssign {
+                        targets,
+                        values: vec![elem],
+                    }
+                };
+                body.insert(0, Stmt::from(bind));
+                hidden
+            }
         };
         Ok(Expr::For {
             var,
@@ -2375,7 +2465,7 @@ impl Parser {
             while self.eat_op(",") {
                 labels.push(self.when_label()?);
             }
-            self.eat_kw("then");
+            self.eat_then();
             let body = self.body_until(&["when", "else", "end"])?;
             whens.push((labels, body));
         }
@@ -2410,7 +2500,7 @@ impl Parser {
             while self.eat_op(",") {
                 cond = Expr::Binary(BinOp::Or, Box::new(cond), Box::new(self.expr()?));
             }
-            self.eat_kw("then");
+            self.eat_then();
             let body = self.body_until(&["when", "else", "end"])?;
             clauses.push((cond, body));
         }
@@ -2443,7 +2533,7 @@ impl Parser {
     fn case_in(&mut self, subject: Expr) -> Result<Expr, String> {
         let mut clauses = Vec::new();
         while self.eat_kw("in") {
-            let pattern = self.parse_pattern()?;
+            let pattern = self.parse_top_pattern()?;
             let guard = if self.eat_kw("if") {
                 Some(self.expr()?)
             } else if self.eat_kw("unless") {
@@ -2451,7 +2541,7 @@ impl Parser {
             } else {
                 None
             };
-            self.eat_kw("then");
+            self.eat_then();
             let body = self.body_until(&["in", "else", "end"])?;
             clauses.push(InClause {
                 pattern,
@@ -2475,12 +2565,46 @@ impl Parser {
     /// `alias new_name old_name` — desugars to `alias_method(:new, :old)`.
     fn alias_expr(&mut self) -> Result<Expr, String> {
         self.advance(); // alias
+                        // `alias $new $old` — both names share one global variable.
+        if let Tok::GVar(new) = self.peek().clone() {
+            self.advance();
+            let old = match self.advance() {
+                Tok::GVar(old) => old,
+                other => {
+                    return Err(format!(
+                        "line {}: bad global alias target '{other}'",
+                        self.line()
+                    ))
+                }
+            };
+            return Ok(Expr::Call {
+                recv: None,
+                name: ALIAS_GVAR.to_string(),
+                args: vec![Expr::Symbol(new), Expr::Symbol(old)],
+                block: None,
+            });
+        }
         let new_name = self.alias_name()?;
         let old_name = self.alias_name()?;
         Ok(Expr::Call {
             recv: None,
             name: "alias_method".to_string(),
             args: vec![Expr::Symbol(new_name), Expr::Symbol(old_name)],
+            block: None,
+        })
+    }
+
+    /// `undef a, :b, ==` — desugars to `undef_method(:a, :b, :==)`.
+    fn undef_expr(&mut self) -> Result<Expr, String> {
+        self.advance(); // undef
+        let mut args = vec![Expr::Symbol(self.alias_name()?)];
+        while self.eat_op(",") {
+            args.push(Expr::Symbol(self.alias_name()?));
+        }
+        Ok(Expr::Call {
+            recv: None,
+            name: "undef_method".to_string(),
+            args,
             block: None,
         })
     }
@@ -2511,6 +2635,46 @@ impl Parser {
             }
             Tok::Op(o) => Ok(o),
             other => Err(format!("line {}: bad alias name '{other}'", self.line())),
+        }
+    }
+
+    /// A pattern where the brackets of an array or hash pattern may be left out
+    /// (`in Integer, x`, `in a, *rest`, `in name:, age: Integer`).
+    fn parse_top_pattern(&mut self) -> Result<Pattern, String> {
+        if self.starts_hash_pattern() {
+            let (pairs, rest) = self.parse_hash_pattern("")?;
+            return Ok(Pattern::Hash(pairs, rest));
+        }
+        let first = self.parse_pattern()?;
+        if !self.is_op(",") && !matches!(first, Pattern::Splat(_)) {
+            return Ok(first);
+        }
+        let mut elems = vec![first];
+        while self.eat_op(",") {
+            // `in a,` matches any longer array too: `in a, *`.
+            if self.pattern_ends("") {
+                elems.push(Pattern::Splat(None));
+                break;
+            }
+            elems.push(self.parse_pattern()?);
+        }
+        Ok(Pattern::Array(elems))
+    }
+
+    /// Whether a hash pattern's first key (`key:`, `"key":`, `**rest`) is next.
+    fn starts_hash_pattern(&self) -> bool {
+        self.peek_label().is_some()
+            || self.is_op("**")
+            || (matches!(self.peek(), Tok::Str(..)) && self.label_colon_ahead())
+    }
+
+    /// Whether the pattern list delimited by `close` — `""` when it has no
+    /// brackets — ends here.
+    fn pattern_ends(&self, close: &str) -> bool {
+        if close.is_empty() {
+            self.arg_list_ends() || self.is_kw("if") || self.is_kw("unless")
+        } else {
+            self.is_op(close)
         }
     }
 
@@ -2591,8 +2755,22 @@ impl Parser {
                 };
                 Ok(Pattern::Splat(name))
             }
-            Tok::Const(name) => {
+            Tok::Op(o) if o == "(" => {
                 self.advance();
+                self.skip_nl();
+                let p = self.parse_pattern()?;
+                self.skip_nl();
+                self.expect_op(")")?;
+                Ok(p)
+            }
+            Tok::Const(_) | Tok::Op(_) if self.is_const_start() => {
+                let at = self.pos;
+                let name = self.const_path("constant")?;
+                // `in MIN..MAX` is a range between constants.
+                if self.is_op("..") || self.is_op("...") {
+                    self.pos = at;
+                    return Ok(Pattern::Value(self.pattern_value()?));
+                }
                 // `Const[...]` / `Const(...)` deconstruction: an array pattern,
                 // or a hash pattern when it opens with a `key:` label or `**`
                 // (`in Point(x:, y: 2)`).
@@ -2604,7 +2782,7 @@ impl Parser {
                     return Ok(Pattern::Const(name, None));
                 };
                 self.skip_terms();
-                let inner = if self.peek_label().is_some() || self.is_op("**") {
+                let inner = if self.starts_hash_pattern() {
                     let (pairs, rest) = self.parse_hash_pattern(close)?;
                     Pattern::Hash(pairs, rest)
                 } else {
@@ -2630,7 +2808,9 @@ impl Parser {
             elems.push(self.parse_pattern()?);
             while self.eat_op(",") {
                 self.skip_terms();
+                // `[a,]` matches any longer array too: `[a, *]`.
                 if self.is_op(close) {
+                    elems.push(Pattern::Splat(None));
                     break;
                 }
                 elems.push(self.parse_pattern()?);
@@ -2649,8 +2829,10 @@ impl Parser {
     ) -> Result<(Vec<(String, Option<Pattern>)>, HashRest), String> {
         let mut pairs = Vec::new();
         let mut rest = HashRest::None;
-        self.skip_terms();
-        while !self.is_op(close) {
+        if !close.is_empty() {
+            self.skip_terms();
+        }
+        while !self.pattern_ends(close) {
             if self.eat_op("**") {
                 // `**nil` forbids other keys; `**` / `**name` allows them.
                 if self.is_kw("nil") {
@@ -2664,8 +2846,8 @@ impl Parser {
                 }
             } else {
                 let key = match self.advance() {
-                    Tok::Ident(k) | Tok::Const(k) => k,
-                    Tok::Symbol(k) => k,
+                    Tok::Ident(k) | Tok::Const(k) | Tok::Keyword(k) => k,
+                    Tok::Symbol(k) | Tok::Str(k, _) => k,
                     other => {
                         return Err(format!(
                             "line {}: bad hash pattern key '{other}'",
@@ -2675,20 +2857,30 @@ impl Parser {
                 };
                 self.expect_op(":")?;
                 // `key:` shorthand binds `key`; otherwise a subpattern follows.
-                let sub = if self.is_op(",") || self.is_op(close) {
+                let sub = if self.is_op(",")
+                    || self.pattern_ends(close)
+                    || matches!(self.peek(), Tok::Newline)
+                {
                     None
                 } else {
                     Some(self.parse_pattern()?)
                 };
                 pairs.push((key, sub));
             }
-            self.skip_terms();
+            if !close.is_empty() {
+                self.skip_terms();
+            }
             if !self.eat_op(",") {
                 break;
             }
-            self.skip_terms();
+            self.skip_nl();
         }
         Ok((pairs, rest))
+    }
+
+    /// Whether a constant path (`A`, `A::B`, `::A`) is next.
+    fn is_const_start(&self) -> bool {
+        matches!(self.peek(), Tok::Const(_)) || self.is_op("::")
     }
 
     fn class_expr(&mut self) -> Result<Expr, String> {
@@ -2703,7 +2895,7 @@ impl Parser {
                 self.advance();
                 None
             } else {
-                Some(Box::new(self.postfix()?))
+                Some(Box::new(self.expr()?))
             };
             let body = self.body_until(&["end"])?;
             self.expect_kw("end")?;
@@ -2857,70 +3049,39 @@ impl Parser {
         let mut rescues = Vec::new();
         while self.eat_kw("rescue") {
             let mut classes = Vec::new();
-            let mut splat = None;
+            // The entries evaluated at match time: `*error_classes`, and any
+            // that is not a plain constant (`rescue klass`, `rescue errors[:x]`).
+            let mut runtime = Vec::new();
             // optional list of exception class names, each possibly namespaced
             // (`rescue Foo::Bar => e`) or top-level-scoped (`rescue ::NameError`)
-            // — stored under its qualified name. A `*expr` entry (`rescue
-            // *error_classes => e`) is a runtime array of classes, evaluated at
-            // match time.
-            loop {
-                if self.is_op("*") {
-                    self.advance(); // *
-                    splat = Some(self.ternary()?);
-                    if !self.eat_op(",") {
-                        break;
-                    }
-                    continue;
-                }
-                self.eat_op("::"); // optional leading top-level `::`
-                let Tok::Const(c) = self.peek().clone() else {
-                    break;
-                };
-                self.advance();
-                let mut path = c;
-                while self.is_op("::") {
-                    self.advance(); // ::
-                    match self.advance() {
-                        Tok::Const(seg) => {
-                            path.push_str("::");
-                            path.push_str(&seg);
-                        }
-                        other => {
-                            return Err(format!(
-                                "line {}: expected constant after '::' in rescue, found '{}'",
-                                self.line(),
-                                other
-                            ))
-                        }
+            // — stored under its qualified name.
+            while !self.is_op("=>")
+                && !self.is_kw("then")
+                && !matches!(self.peek(), Tok::Newline | Tok::Semicolon)
+            {
+                if self.eat_op("*") {
+                    runtime.push(Expr::Splat(Box::new(self.ternary()?)));
+                } else {
+                    let e = self.ternary()?;
+                    match Self::const_ref_path(&e) {
+                        Some(path) => classes.push(path),
+                        None => runtime.push(e),
                     }
                 }
-                classes.push(path);
                 if !self.eat_op(",") {
                     break;
                 }
             }
+            let splat = (!runtime.is_empty()).then_some(Expr::Array(runtime));
             // `=> target` is an ASSIGNMENT of the exception being handled (`$!`)
-            // to a variable of the ENCLOSING scope — a local survives the
-            // `begin`, and an `@ivar`/`@@cvar`/`$global` target is allowed.
+            // to any assignable: a variable of the ENCLOSING scope (a local
+            // survives the `begin`), an attribute or an element.
             let target = if self.eat_op("=>") {
-                let kind = match self.advance() {
-                    Tok::Ident(s) => (VarKind::Local, s),
-                    Tok::IVar(s) => (VarKind::Instance, s),
-                    Tok::CVar(s) => (VarKind::Class, s),
-                    Tok::GVar(s) => (VarKind::Global, s),
-                    other => {
-                        return Err(format!(
-                            "line {}: expected identifier, found '{}'",
-                            self.line(),
-                            other
-                        ))
-                    }
-                };
-                Some(Expr::Var(kind.0, kind.1))
+                Some(self.postfix()?)
             } else {
                 None
             };
-            self.eat_kw("then");
+            self.eat_then();
             let mut body = self.body_until(&["rescue", "else", "ensure", "end"])?;
             if let Some(t) = target {
                 let bang = Expr::Var(VarKind::Global, "!".into());
@@ -2934,6 +3095,12 @@ impl Parser {
         }
         // `else` (after all rescues, before ensure) runs when the body raised no
         // exception. Returned to the caller, which appends it to the begin body.
+        if rescues.is_empty() && self.is_kw("else") {
+            return Err(format!(
+                "line {}: else without rescue is useless",
+                self.line()
+            ));
+        }
         let els = if self.eat_kw("else") {
             Some(self.body_until(&["ensure", "end"])?)
         } else {
@@ -2952,7 +3119,10 @@ impl Parser {
         // A receiver-qualified def: `def self.name` (class method), or
         // `def obj.name` / `def Klass.name` (a singleton method on that object /
         // class). Recognized when the token after the receiver is a `.`.
-        let dot_next = matches!(&self.toks[self.pos + 1].kind, Tok::Op(o) if o == ".");
+        let dot_next = self
+            .toks
+            .get(self.pos + 1)
+            .is_some_and(|t| matches!(&t.kind, Tok::Op(o) if o == "." || o == "::"));
         let mut singleton = false;
         let mut singleton_recv: Option<Box<Expr>> = None;
         // `def (expr).name` — a singleton method on the value of any expression.
@@ -2962,7 +3132,9 @@ impl Parser {
             let recv = self.expr()?;
             self.skip_nl();
             self.expect_op(")")?;
-            self.expect_op(".")?;
+            if !self.eat_op("::") {
+                self.expect_op(".")?;
+            }
             singleton_recv = Some(Box::new(recv));
         } else if dot_next {
             match self.peek().clone() {
@@ -3084,23 +3256,64 @@ impl Parser {
     /// stopping at `end`. If any rescue/ensure clause is present, the body is
     /// wrapped in a `Begin` node.
     fn body_with_rescue(&mut self) -> Result<Vec<Stmt>, String> {
-        let mut body = self.body_until(&["rescue", "ensure", "end"])?;
+        let body = self.body_until(&["rescue", "else", "ensure", "end"])?;
         let (rescues, els, ensure) = self.rescue_tail()?;
         if rescues.is_empty() && ensure.is_none() {
             Ok(body)
         } else {
-            // The `else` body runs after the main body when it raised nothing;
-            // append it (an exception in it is not caught by these rescues in MRI,
-            // a rarely-material difference).
-            if let Some(e) = els {
-                body.extend(e);
-            }
-            Ok(vec![Expr::Begin {
+            Ok(vec![self.begin_expr(body, rescues, els, ensure).into()])
+        }
+    }
+
+    /// A `begin` with its clauses. An `else` body runs once the main body has
+    /// finished without raising, OUTSIDE the reach of the rescues but inside
+    /// `ensure`, and its value is the whole expression's. It lowers to
+    ///
+    /// ```text
+    /// begin
+    ///   ok = false
+    ///   value = begin; BODY; ok = true; rescue …; end
+    ///   ok ? ELSE : value
+    /// ensure … end
+    /// ```
+    fn begin_expr(
+        &mut self,
+        mut body: Vec<Stmt>,
+        rescues: Vec<Rescue>,
+        els: Option<Vec<Stmt>>,
+        ensure: Option<Vec<Stmt>>,
+    ) -> Expr {
+        let Some(els) = els.filter(|_| !rescues.is_empty()) else {
+            return Expr::Begin {
                 body,
                 rescues,
                 ensure,
-            }
-            .into()])
+            };
+        };
+        self.tmp += 1;
+        let var = |what: &str| Expr::Var(VarKind::Local, format!("__else_{what}{}__", self.tmp));
+        let set =
+            |target: Expr, value: Expr| Stmt::from(Expr::Assign(Box::new(target), Box::new(value)));
+        body.push(set(var("ok"), Expr::True));
+        let guarded = Expr::Begin {
+            body,
+            rescues,
+            ensure: None,
+        };
+        Expr::Begin {
+            body: vec![
+                set(var("ok"), Expr::False),
+                set(var("value"), guarded),
+                Expr::If {
+                    cond: Box::new(var("ok")),
+                    then: els,
+                    elifs: vec![],
+                    els: Some(vec![var("value").into()]),
+                }
+                .into(),
+            ],
+            rescues: vec![],
+            ensure,
         }
     }
 
@@ -3255,7 +3468,9 @@ impl Parser {
             });
         }
         let default = if !splat && self.eat_op("=") {
-            Some(self.ternary()?)
+            // `def f(state = _ = nil)`
+            let value = self.ternary()?;
+            Some(self.assign_tail(value)?)
         } else {
             None
         };
@@ -3292,7 +3507,10 @@ impl Parser {
         } else {
             // `-> v { … }` / `->v{ … }` / `-> a, b { … }` — parameters without
             // parentheses, terminated by the `{`/`do` body.
-            while matches!(self.peek(), Tok::Ident(_)) || self.is_op("*") || self.is_op("&") {
+            while matches!(self.peek(), Tok::Ident(_))
+                || self.peek_label().is_some()
+                || ["*", "**", "&", "("].iter().any(|o| self.is_op(o))
+            {
                 had_parens = true;
                 self.block_param(&mut acc)?;
                 if !self.eat_op(",") {
@@ -3333,26 +3551,33 @@ impl Parser {
         let mut items = Vec::new();
         // Array elements are `arg`-level, so one-line pattern matching (`in`/`=>`)
         // is not consumed here (it belongs to `expr`).
-        let elem = |p: &mut Self| -> Result<Expr, String> {
-            if p.is_op("*") {
-                p.advance();
-                Ok(Expr::Splat(Box::new(p.arg()?)))
-            } else {
-                p.arg()
-            }
-        };
-        if !self.is_op("]") {
-            items.push(elem(self)?);
-            while self.eat_op(",") {
-                self.skip_terms();
-                if self.is_op("]") {
+        // Trailing `key: v` / `k => v` / `**h` pairs make one Hash element
+        // (`[1, a: 2]` is `[1, {a: 2}]`).
+        let mut amp = None;
+        let (mut kwargs, mut kwsplats) = (Vec::new(), Vec::new());
+        self.bracketed(|p| {
+            while !p.is_op("]") {
+                p.arg_or_amp(&mut items, &mut amp, &mut kwargs, &mut kwsplats)?;
+                p.skip_terms();
+                if !p.eat_op(",") {
                     break;
                 }
-                items.push(elem(self)?);
+                p.skip_terms();
             }
+            p.expect_op("]")
+        })?;
+        Self::push_trailing_kwargs(&mut items, kwargs, kwsplats);
+        // The pairs are an element here, not keyword arguments.
+        if let Some(last) = items.pop() {
+            items.push(match last {
+                Expr::KwArgs(h) => *h,
+                Expr::Splat(kw) if matches!(*kw, Expr::KwArgs(_)) => match *kw {
+                    Expr::KwArgs(h) => *h,
+                    _ => unreachable!(),
+                },
+                other => other,
+            });
         }
-        self.skip_terms();
-        self.expect_op("]")?;
         Ok(Expr::Array(items))
     }
 
@@ -3375,26 +3600,33 @@ impl Parser {
                 None => next,
             }
         };
-        while !self.is_op("}") {
-            if self.eat_op("**") {
-                if !pairs.is_empty() {
-                    chain = Some(merge(chain.take(), Expr::Hash(std::mem::take(&mut pairs))));
+        self.bracketed(|p| {
+            while !p.is_op("}") {
+                if p.eat_op("**") {
+                    if !pairs.is_empty() {
+                        chain = Some(merge(chain.take(), Expr::Hash(std::mem::take(&mut pairs))));
+                    }
+                    // `{**}` spreads the anonymous `**` parameter.
+                    let splat = if p.arg_list_ends() {
+                        Expr::Var(VarKind::Local, "**".into())
+                    } else {
+                        p.arg()?
+                    };
+                    // Start from an empty hash so `{**h}` copies rather than aliasing h.
+                    let base = chain.take().unwrap_or_else(|| Expr::Hash(Vec::new()));
+                    chain = Some(merge(Some(base), splat));
+                } else {
+                    pairs.push(p.hash_pair()?);
                 }
-                let splat = self.arg()?;
-                // Start from an empty hash so `{**h}` copies rather than aliasing h.
-                let base = chain.take().unwrap_or_else(|| Expr::Hash(Vec::new()));
-                chain = Some(merge(Some(base), splat));
-            } else {
-                pairs.push(self.hash_pair()?);
+                p.skip_terms();
+                if !p.eat_op(",") {
+                    break;
+                }
+                p.skip_terms();
             }
-            self.skip_terms();
-            if !self.eat_op(",") {
-                break;
-            }
-            self.skip_terms();
-        }
-        self.skip_terms();
-        self.expect_op("}")?;
+            p.skip_terms();
+            p.expect_op("}")
+        })?;
         if !pairs.is_empty() || chain.is_none() {
             chain = Some(merge(chain.take(), Expr::Hash(pairs)));
         }
@@ -3473,11 +3705,57 @@ impl Parser {
     /// — Ruby 3.1 value-omitted shorthand (`{x:}`, `f(x:)`), where the value is
     /// the local variable / method named after the label.
     fn label_value_omitted(&self) -> bool {
-        self.is_op(",")
-            || self.is_op("}")
-            || self.is_op(")")
-            || self.is_op("]")
-            || matches!(self.peek(), Tok::Newline | Tok::Eof)
+        self.arg_list_ends()
+    }
+
+    /// Whether the current token cannot begin an argument, so the sigil or label
+    /// before it stands alone: `f(*)`, `f(x:, &)`, `super a:, b:` before `end`.
+    fn arg_list_ends(&self) -> bool {
+        match self.peek() {
+            Tok::Newline | Tok::Semicolon | Tok::Eof => true,
+            Tok::Op(o) => matches!(o.as_str(), "," | "}" | ")" | "]"),
+            Tok::Keyword(k) => Self::closes_expr(k),
+            _ => false,
+        }
+    }
+
+    /// Whether keyword `k` can only follow a finished expression.
+    fn closes_expr(k: &str) -> bool {
+        matches!(
+            k,
+            "then"
+                | "do"
+                | "end"
+                | "else"
+                | "elsif"
+                | "when"
+                | "in"
+                | "rescue"
+                | "ensure"
+                | "and"
+                | "or"
+        )
+    }
+
+    /// Run `f` as a bracketed context, where a `do` block binds to the nearest
+    /// call again: `foo (bar.map do |x| … end)`.
+    fn bracketed<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let saved = std::mem::replace(&mut self.no_do_block, false);
+        let r = f(self);
+        self.no_do_block = saved;
+        r
+    }
+
+    /// Consume an optional `then`, which may stand on a line of its own.
+    fn eat_then(&mut self) {
+        let at = self.pos;
+        self.skip_nl();
+        if !self.eat_kw("then") {
+            self.pos = at;
+        }
     }
 }
 
@@ -3597,6 +3875,7 @@ fn parse_interp_fragment(src: &str) -> Result<(Vec<Stmt>, ImplicitParams), Strin
         no_rescue_mod: false,
         nparam_stack: vec![0],
         it_stack: vec![false],
+        begin_blocks: Vec::new(),
     };
     let stmts = p.program()?;
     let seen = ImplicitParams {
@@ -3800,33 +4079,21 @@ fn scan_interp_with(
             if !lit.is_empty() {
                 parts.push(StrPart::Lit(std::mem::take(&mut lit)));
             }
-            // find matching close brace (no nested-brace tracking beyond depth)
-            let mut depth = 1;
-            let start = i + 2;
-            let mut j = start;
-            while j < b.len() && depth > 0 {
-                match b[j] {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
-                    _ => {}
-                }
-                if depth == 0 {
-                    break;
-                }
-                j += 1;
-            }
-            if depth != 0 {
-                return Err("unterminated #{ } interpolation".into());
-            }
-            let inner = &raw[start..j];
-            let stmts = parse(inner)?;
-            let e = stmts
-                .into_iter()
-                .last()
-                .map(|s| s.expr)
-                .unwrap_or(Expr::Str(vec![StrPart::Lit(String::new())]));
+            let end = crate::lexer::interpolation_end(b, i + 2)
+                .ok_or("unterminated #{ } interpolation")?;
+            let mut stmts = parse(&raw[i + 2..end - 1])?;
+            // `#{a; b}` runs both and answers the last.
+            let e = match stmts.len() {
+                0 => Expr::Str(vec![StrPart::Lit(String::new())]),
+                1 => stmts.remove(0).expr,
+                _ => Expr::Begin {
+                    body: stmts,
+                    rescues: Vec::new(),
+                    ensure: None,
+                },
+            };
             parts.push(StrPart::Interp(Box::new(e)));
-            i = j + 1;
+            i = end;
             continue;
         }
         let clen = utf8_len(b[i]);

@@ -1085,8 +1085,8 @@ Honest limitations of this surface:
   byte-based and starts an identifier only on an ASCII letter or `_`, so a
   UTF-8 name is rejected with `unexpected character`. Everything else below **is**
   lexed. Heredocs (`<<END`, `<<~SQL`, `<<-EOT`, `<<'RAW'`),
-  `%w[]` / `%i[]` word/symbol arrays (and the `()`/`{}`/`<>` delimiter variants,
-  plus the interpolating `%W[]` / `%I[]` forms; `\ ` joins a word across a
+  `%w[]` / `%i[]` word/symbol arrays (any punctuation delimits a percent literal,
+  `=` excepted, plus the interpolating `%W[]` / `%I[]` forms; `\ ` joins a word across a
   space and an escaped delimiter is literal, as in MRI),
   double-quoted `#{}` interpolation, `?c` character literals, regex literals
   (`/pat/flags`, with `i`/`m`/`x` flags), radix integer literals

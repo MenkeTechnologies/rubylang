@@ -4006,6 +4006,16 @@ fn psub(e: Expr, n: i64) -> Expr {
     Expr::Binary(BinOp::Sub, Box::new(e), Box::new(Expr::Int(n)))
 }
 
+/// The read of a constant path (`A::B::C`): the first segment resolves
+/// lexically, each later one under the constant before it.
+fn const_path_expr(path: &str) -> Expr {
+    let mut segments = path.split("::");
+    let first = segments.next().unwrap_or_default().to_string();
+    segments.fold(Expr::Var(VarKind::Const, first), |scope, name| {
+        pcall(scope, name, vec![])
+    })
+}
+
 /// Unique-name source for find-pattern scan temporaries.
 static FIND_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -4027,13 +4037,10 @@ fn lower_pattern(pat: &Pattern, subj: &Expr) -> (Expr, Vec<Expr>) {
                 Box::new(subj.clone()),
             )],
         ),
-        Pattern::Const(name, None) => (
-            eqq_check(&Expr::Var(VarKind::Const, name.clone()), subj),
-            vec![],
-        ),
+        Pattern::Const(name, None) => (eqq_check(&const_path_expr(name), subj), vec![]),
         // `Const[...]` / `Const(...)` — class check plus a deconstructed match.
         Pattern::Const(name, Some(inner)) => {
-            let type_test = eqq_check(&Expr::Var(VarKind::Const, name.clone()), subj);
+            let type_test = eqq_check(&const_path_expr(name), subj);
             // A hash-form inner pattern (`Point(x:, y:)`) reads `deconstruct_keys`
             // off the subject itself; an array form reads `deconstruct`.
             let (t, binds) = match inner.as_ref() {
