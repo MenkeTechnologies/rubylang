@@ -105,8 +105,8 @@ pub fn stat_object(st: &libc::stat) -> Value {
 }
 
 #[allow(clippy::unnecessary_cast)] // `mode_t` differs between platforms
-fn kind(st: &libc::stat) -> u32 {
-    st.st_mode as u32 & libc::S_IFMT as u32
+fn kind(st: &libc::stat) -> libc::mode_t {
+    st.st_mode & libc::S_IFMT
 }
 
 fn done(result: libc::c_int, function: &str, detail: &str) -> Result<Value, String> {
@@ -186,12 +186,12 @@ pub fn class_method(name: &str, args: &[Value]) -> Option<Result<Value, String>>
             Err(e) => Err(errno_error(e, &format!("rb_file_s_{name}"), Some(&p))),
         }),
         "exist?" => exists_and(|_| true),
-        "file?" => exists_and(|st| kind(st) == u32::from(libc::S_IFREG)),
-        "directory?" => exists_and(|st| kind(st) == u32::from(libc::S_IFDIR)),
-        "pipe?" => exists_and(|st| kind(st) == u32::from(libc::S_IFIFO)),
-        "socket?" => exists_and(|st| kind(st) == u32::from(libc::S_IFSOCK)),
-        "blockdev?" => exists_and(|st| kind(st) == u32::from(libc::S_IFBLK)),
-        "chardev?" => exists_and(|st| kind(st) == u32::from(libc::S_IFCHR)),
+        "file?" => exists_and(|st| kind(st) == libc::S_IFREG),
+        "directory?" => exists_and(|st| kind(st) == libc::S_IFDIR),
+        "pipe?" => exists_and(|st| kind(st) == libc::S_IFIFO),
+        "socket?" => exists_and(|st| kind(st) == libc::S_IFSOCK),
+        "blockdev?" => exists_and(|st| kind(st) == libc::S_IFBLK),
+        "chardev?" => exists_and(|st| kind(st) == libc::S_IFCHR),
         "setuid?" => exists_and(|st| st.st_mode & libc::S_ISUID != 0),
         "setgid?" => exists_and(|st| st.st_mode & libc::S_ISGID != 0),
         "sticky?" => exists_and(|st| st.st_mode & libc::S_ISVTX != 0),
@@ -211,9 +211,8 @@ pub fn class_method(name: &str, args: &[Value]) -> Option<Result<Value, String>>
                 Err(e) => Err(errno_error(e, "rb_file_s_size", Some(&p))),
             })
         }
-        "symlink?" => path_at(args, 0).map(|p| {
-            Value::Bool(stat_call(&p, false).is_ok_and(|st| kind(&st) == u32::from(libc::S_IFLNK)))
-        }),
+        "symlink?" => path_at(args, 0)
+            .map(|p| Value::Bool(stat_call(&p, false).is_ok_and(|st| kind(&st) == libc::S_IFLNK))),
         "readable_real?" | "readable?" => access(libc::R_OK),
         "writable_real?" | "writable?" => access(libc::W_OK),
         "executable_real?" | "executable?" => access(libc::X_OK),
