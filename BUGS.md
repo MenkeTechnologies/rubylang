@@ -7,7 +7,7 @@ by `tests/parity.rs`). This file tracks what is deliberately not done yet, so th
 gaps are honest rather than surprising. Unimplemented METHODS raise
 `undefined method` rather than answering a plausible value. The guarantee stops
 at methods and constants: an unmodelled library constant (`FileUtils`,
-`Socket`, `Benchmark`, `Open3`, …) raises `NameError: uninitialized constant`
+`Socket`, `Benchmark`, …) raises `NameError: uninitialized constant`
 as MRI does without the require, even after `require` succeeds. A few flag-valued APIs answer a wrong number rather than
 refusing (`Regexp::EXTENDED`/`MULTILINE` read back as `1`; `~/re/` answers
 `-1`). Those are listed in their own sections below.
@@ -1367,9 +1367,10 @@ Honest limitations of this surface:
     directly, so a missing program is `Errno::ENOENT` for backticks and `nil`
     for `system`, with `$?.exitstatus` 127. `$?` / `Process.last_status` is a
     `Process::Status` decoding the raw wait status (`exitstatus`, `success?`,
-    `signaled?`, `termsig`, `to_i`, `inspect`). Still open: `exec`, `spawn`,
-    `Process.wait`, `IO.popen`, `Open3`, and the redirection options
-    (`out:`/`err:`/`in:` raise `NotImplementedError`). `Process::Status`
+    `signaled?`, `termsig`, `to_i`, `inspect`). `spawn`, `exec`, `fork`,
+    `Process.wait*`/`kill`/`detach`/`daemon`, `IO.popen`, `Open3` (the
+    reference library, bundled) and the redirection options are in
+    `src/process.rs`. `Process::Status`
     instances expose their state as `@__pid`/`@__status`/`@__message` through
     `instance_variables`, where MRI shows none.
   - **Identifiers may be non-ASCII — fixed.** Every byte >= 0x80 is an
@@ -2047,9 +2048,15 @@ Honest limitations of this surface:
   consumer thread that `pop`s an empty queue correctly parks until a `push`.
   `ConditionVariable` uses a generation counter so a signal delivered after the
   waiter starts waiting is never lost (bare non-predicate signals can still race,
-  as in MRI). Not yet: `report_on_exception`'s stderr warning, and MRI's fatal
-  deadlock detector (a program that waits on a queue no thread will ever feed
-  hangs rather than aborting). Fibers remain thread-owned (a fiber is resumed only
+  as in MRI). `kill`, `raise`, `wakeup`/`run`, `stop`, names, thread variables,
+  `report_on_exception` and `abort_on_exception` work, and a program whose every
+  thread waits forever ends with MRI's `No live threads left. Deadlock?` error
+  (without its per-thread dump). `Thread#kill`/`#raise`, `Timeout.timeout` and
+  signal handlers take effect at the next method or block call or blocking
+  operation: a loop of nothing but arithmetic (`i += 1 while true`) compiles to
+  bytecode with no such point, so a timeout cannot interrupt it. A signal the
+  program has not reached for two seconds takes its default action. `Ractor` is
+  not modelled. Fibers remain thread-owned (a fiber is resumed only
   on its creating thread, as in MRI).
 - **Bignum.** Integers auto-promote to arbitrary precision on overflow, like
   MRI: values that fit stay `i64` immediates, and only the overflow path
@@ -2506,10 +2513,10 @@ class-level one-shot `hexdigest`/`digest`/`base64digest`.
   `2>&1` a `$stderr.puts` lands BEFORE earlier `puts` output still in the
   buffer. rubylang interleaves the two streams in program order.
 
-Backed by `std::fs`/`std::io`, verified method-by-method against the reference
-`ruby`. The `std::fs::File` is stored in a host side table (`io_handles`),
-indexed by an `RObj::IoHandle` — the same non-`Clone`-in-a-`Clone`-enum pattern
-`Fiber` uses for its coroutine. `STDOUT`/`STDERR`/`STDIN` (and the matching
+A stream is a descriptor with its own read and write buffers (`src/io.rs`),
+shared by files, pipes, `IO.popen` and sockets, and verified method-by-method
+against the reference `ruby`. It is stored in a host side table (`io_handles`),
+indexed by an `RObj::IoHandle`. Waits release the GVL. `STDOUT`/`STDERR`/`STDIN` (and the matching
 `$stdout`/`$stderr`/`$stdin` globals) are pre-seeded stream handles.
 
 **Working, output-matched to MRI:** `File.read`/`write` (write returns the byte
@@ -2556,36 +2563,19 @@ too)/`close`/`closed?`/`flush`/`inspect`
 - **`Dir.glob` drops a literal `./` prefix.** The `glob` crate normalizes
   `./a.txt` to `a.txt`, so a pattern like `{sub,.}/*.txt` loses the `./` MRI
   keeps. `*`, `*.ext`, `**`, `[..]`, and brace patterns all match exactly.
-- **`gets` reads byte-at-a-time** (one syscall per byte) — correct, not tuned
-  for large-file line iteration.
-- **No pipe/command IO** (`open("|cmd")`), no `File.chmod`/`symlink`/`stat`
-  struct, no `IO.select`, no separator/limit args to `gets`/`readlines`.
-  Positioning and the small readers exist on a File: `pos`/`tell`/`pos=`/
-  `seek(off, whence)` (`IO::SEEK_*` or `:SET`/`:CUR`/`:END`)/`rewind`/`eof?`,
-  `read(length)` (binary, nil at end of file), `readline`, `getc`/`readchar`,
-  `getbyte`/`readbyte`, `each_char`/`each_byte`, and `lineno` counting every
-  line read. A block-less `each_line` still reads the rest of the file up
-  front, so `f.each_line.first(2)` leaves the position at the end (MRI: after
-  the second line). `File.ftype`/`split`/`path`/`mtime`/`atime`/`ctime`/
-  `identical?`/`rename`/`new` and `Dir.children`/`each_child`/`empty?` exist;
-  `readable?`/`writable?`/`executable?` ask `access(2)`. `File.fnmatch` is a
-  port of dir.c's matcher (every `FNM_*` flag, `**/`, the leading-dot rule).
-  `File.superclass` is `Object`, not `IO`.
- `File`/`IO`/`Dir` are not user-subclassable.
+- **Streams.** `File.stat`/`lstat`/`chmod`/`symlink`/`link`/`readlink`/`utime`/
+  `truncate`/`mkfifo`/`umask`, `IO.pipe`/`select`/`popen`/`copy_stream`,
+  `read_nonblock`/`write_nonblock`, `ungetc`, `pread`, `reopen`, and the
+  separator, limit and `chomp:` arguments of the line readers work. `Dir.new`
+  reads the whole directory when it is opened. `Dir.tmpdir` answers without
+  `require "tmpdir"`, where MRI raises `NoMethodError`.
 - **`.localtime`/timezones** are unmodeled elsewhere (see Runtime); file mtimes
   are not surfaced as `Time` objects.
 
 ## Sockets (`TCPServer` / `TCPSocket`)
 
-Backed by `std::net` (`TcpListener`/`TcpStream`) — no C extension, no external
-crate. A socket value is an `RObj::IoHandle` into the same `io_handles` side
-table as `File`/`IO`, with two new `IoCell` cases (`TcpListener`/`TcpStream`);
-the non-`Clone` OS handles live in the table exactly like `File`'s
-`std::fs::File` and `Fiber`'s coroutine. Every blocking syscall (`accept`,
-`read`, `write`) is issued on a `try_clone`d handle *after* the host borrow is
-released, so a blocked socket never holds the interpreter lock. `TCPSocket`
-reads are buffered (a 4 KiB read-ahead `VecDeque`) so `gets`/`read` don't issue
-one syscall per byte. This is enough to serve HTTP: a pure-Ruby `TCPServer`
+`src/socket.rs`: `std::net` binds and connects, and the socket is then a stream
+like any other (see File/IO), so every `IO` method works on it. This is enough to serve HTTP: a pure-Ruby `TCPServer`
 accept loop reading a request and writing an `HTTP/1.1 200` response is verified
 end-to-end (`tests/socket.rs`, incl. a raw `std::net` client and `curl`).
 
@@ -2600,32 +2590,17 @@ end-to-end (`tests/socket.rs`, incl. a raw `std::net` client and `curl`).
 - `TCPSocket#gets` (line, buffered), `#read(n)` (exactly `n`, or all with
   `read`/`read(nil)`), `#readpartial(n)`, `#write`/`#<<`/`#print`/`#puts`,
   `#each_line`/`#each`, `#peeraddr`/`#remote_address`, `#addr`/`#local_address`,
-  `#close`, `#closed?`. `#inspect`/`#to_s` → `#<TCPServer:127.0.0.1:PORT>` /
-  `#<TCPSocket:PEER>`.
+  `#close`, `#closed?`. `#inspect` →
+  `#<TCPServer:fd N, AF_INET, 127.0.0.1, PORT>`.
 - `require 'socket'` is a no-op returning true (the classes are always present).
 
 **Known gaps / divergences:**
 - **TCP only.** No `UDPSocket`, no `UNIXSocket`/`UNIXServer`, no `Socket`
   (the low-level BSD-socket class), no `Addrinfo`. `#local_address`/
   `#remote_address` return the `#addr` array, not a real `Addrinfo` object.
-- **Blocking only.** No `IO.select`, no `IO#wait_readable`/`wait_writable`, no
-  event loop. `#read_nonblock` is best-effort: it toggles `O_NONBLOCK` for one
-  read and raises `IO::EAGAINWaitReadable` on `WouldBlock` / `EOFError` at EOF,
-  but `TCPServer#accept_nonblock` falls back to a blocking `accept` (the
-  buffered model has no pending-queue to peek). No `IO.select`-based
-  multiplexing means one connection at a time unless the caller threads.
 - **No TLS/SSL.** No `OpenSSL::SSL::SSLSocket` — plaintext HTTP only, not HTTPS.
-- **No `Errno` hierarchy on the SOCKET path.** Connect/bind failures still raise
-  a single `SocketError` carrying the OS message, not the specific
-  `Errno::ECONNREFUSED` / `Errno::EADDRINUSE` MRI raises. The `Errno::*` classes
-  themselves now exist and the FILESYSTEM path uses them (see File/IO above);
-  only the socket raise sites have not been converted, because they do not go
-  through `sys_err`. Still a rescuable `StandardError` descendant; only the
-  class name differs.
-- **No socket options / timeouts.** No `setsockopt`/`getsockopt`,
-  `SO_REUSEADDR`, `TCP_NODELAY`, `#recv`/`#send` with flags, connect/read
-  timeouts, or `#shutdown`. `#close_read`/`#close_write` close the whole socket.
-- **No separator/limit args** to `gets`/`readlines`; `gets` is `\n`-terminated.
+- **No socket options.** No `setsockopt`/`getsockopt`; `#send` ignores its
+  flags argument.
 - `TCPServer`/`TCPSocket` are not user-subclassable.
 
 ## Database persistence (`SQLite3::Database`)

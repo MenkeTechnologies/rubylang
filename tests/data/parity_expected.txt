@@ -8447,3 +8447,110 @@ String
 Array
 false
 [[1], [2]]
+#==#
+"l1\n"
+1
+"l2\n\n"
+7
+false
+"l4"
+true
+nil
+nil
+9
+true
+true
+"\nl2"
+#==#
+"a11\n2\n005"
+true
+"link"
+true
+"not opened for writing"
+[[0, "a11\n", 1], [1, "2\n", 2], [2, "005", 3]]
+#==#
+["a.txt"]
+["a.txt", "s"]
+[".", "..", "a.txt", "s"]
+["a.txt", "s"]
+Errno::ENOTEMPTY
+"Directory not empty @ dir_s_rmdir - D"
+"File exists @ dir_s_mkdir - D"
+#==#
+IO::EAGAINWaitReadable
+"Resource temporarily unavailable - read would block"
+:wait_readable
+nil
+true
+"hi"
+""
+false
+true
+#==#
+3
+true
+4
+"x"
+"a"
+false
+6
+#==#
+"DEFAULT"
+true
+Proc
+"Invalid argument - SIGKILL"
+"TERM"
+SignalException
+"SIGTERM"
+#==#
+Timeout::Error
+"execution expired"
+7
+"late"
+[1]
+#==#
+1
+false
+false
+"inj"
+:woke
+3
+1
+#==#
+nil
+"queue empty"
+1
+nil
+true
+"queue closed"
+[0, 1, 2]
+1
+"deadlock; recursive locking"
+"Attempt to unlock a mutex which is not locked"
+#==#
+[1, 2]
+#==#
+["hi", "e\n", 3]
+"a\nb\n"
+"a\nb\n"
+"No such file or directory - nonexistent_zz"
+#==#
+a
+m1
+b
+m2
+a
+m10
+b
+m21
+a
+w1
+b
+w2
+:r
+a
+s1
+b
+s2
+true
+true

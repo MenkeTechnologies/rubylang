@@ -65,8 +65,12 @@ JIT. rubylang carries no VM or JIT of its own. Highlights:
   atomic. `Thread#join`/`#value` release the GVL while waiting and re-raise a
   thread's exception; each thread swaps in its own call stack. `Mutex`, `Queue`/
   `SizedQueue`, and `ConditionVariable` are provided — a blocking `Queue#pop`/
-  `ConditionVariable#wait` releases the GVL and parks on its own condvar until a
-  producer/signaller wakes it.
+  `ConditionVariable#wait` releases the GVL and parks until a producer/signaller
+  wakes it. `Thread#kill`/`#raise`, `Timeout.timeout` and `trap` handlers reach a
+  waiting thread.
+- **Processes and streams** — `spawn`, `fork`, `exec`, `IO.popen`, `IO.pipe`,
+  `IO.select`, redirections, `Process.wait`/`kill`/`detach` and `Open3` over real
+  descriptors.
 - **Ruby truthiness** — only `nil` and `false` are falsy (`0` and `""` are
   true); conditions normalize through a `TRUTHY` op before a native branch.
 - **AOP intercepts** — a glob-matched before/after/around method-intercept

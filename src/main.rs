@@ -95,6 +95,7 @@ fn run() -> ExitCode {
         if cli.check_syntax {
             return finish(check_syntax(&src));
         }
+        rubylang::process::install_default_handlers();
         return match rubylang::eval_str_cfg(&src, &cfg) {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => fail_run(&e),
@@ -154,6 +155,7 @@ fn run() -> ExitCode {
                 Err(e) => fail(&e),
             };
         }
+        rubylang::process::install_default_handlers();
         return match rubylang::eval_file_cfg(&file, &cfg) {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => fail_run(&e),
@@ -167,6 +169,7 @@ fn run() -> ExitCode {
 
     // No file and non-interactive stdin: run stdin as a script (`$0` == "-").
     let src = std::io::read_to_string(std::io::stdin()).unwrap_or_default();
+    rubylang::process::install_default_handlers();
     if cli.check_syntax {
         return finish(check_syntax(&src));
     }

@@ -162,3 +162,83 @@ fn io_sync_is_a_per_stream_flag() {
         "false\ntrue\nfalse\ntrue\n0\nnil\nfalse\n"
     );
 }
+
+/// Stdout, stderr and the wait status of a program that ends abnormally.
+fn run_ending(src: &str) -> (String, String, std::process::ExitStatus) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ruby"))
+        .arg("-e")
+        .arg(src)
+        .output()
+        .expect("spawn ruby");
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        out.status,
+    )
+}
+
+/// An uncaught signal runs `ensure`, then ends the process by that signal;
+/// only an Interrupt is reported.
+#[test]
+fn an_uncaught_signal_ends_the_process_by_that_signal() {
+    use std::os::unix::process::ExitStatusExt;
+    let (out, err, status) =
+        run_ending("begin; Process.kill(:INT, $$); sleep; ensure; puts 'ens'; end");
+    assert_eq!(out, "ens\n");
+    assert_eq!(
+        err,
+        "-e:1:in 'Process.kill': Interrupt\n\tfrom -e:1:in '<main>'\n"
+    );
+    assert_eq!(status.signal(), Some(2));
+    let (out, err, status) = run_ending("Process.kill(:TERM, $$); sleep 5");
+    assert_eq!((out.as_str(), err.as_str()), ("", ""));
+    assert_eq!(status.signal(), Some(15));
+}
+
+/// `ruby script | head -1` ends: the write to a closed pipe raises.
+#[test]
+fn writing_to_a_closed_pipe_raises_epipe() {
+    let script = "begin; loop { puts 1 }; rescue SystemCallError => e; \
+                  $stderr.puts e.class, e.message; end";
+    let out = Command::new("sh")
+        .args(["-c", "\"$0\" -e \"$1\" | head -1"])
+        .args([env!("CARGO_BIN_EXE_ruby"), script])
+        .output()
+        .expect("spawn sh");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Errno::EPIPE\nBroken pipe @ rb_sys_fail_on_write - <STDOUT>\n"
+    );
+}
+
+#[test]
+fn a_program_waiting_on_nothing_is_a_fatal_deadlock() {
+    let (_, err, status) = run_ending("Queue.new.pop");
+    assert!(
+        err.contains("No live threads left. Deadlock? (fatal)"),
+        "{err}"
+    );
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
+fn at_exit_sees_what_ended_the_program() {
+    let (out, _, status) = run_ending("at_exit { p $! }; trap('EXIT') { puts 'trap' }; exit 3");
+    assert_eq!(out, "trap\n#<SystemExit: exit>\n");
+    assert_eq!(status.code(), Some(3));
+}
+
+#[test]
+fn an_empty_message_reports_the_class_and_a_long_one_is_decorated_on_its_first_line() {
+    let report = |src: &str| run_ending(src).1;
+    assert_eq!(
+        report("raise ''"),
+        "-e:1:in '<main>': unhandled exception\n"
+    );
+    assert_eq!(report("raise KeyError, ''"), "-e:1:in '<main>': KeyError\n");
+    assert_eq!(
+        report("raise \"a\\nb\""),
+        "-e:1:in '<main>': a (RuntimeError)\nb\n"
+    );
+}

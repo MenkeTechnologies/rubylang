@@ -123,6 +123,14 @@ pub(crate) fn is_kernel_function(name: &str) -> bool {
             | "sleep"
             | "`"
             | "system"
+            | "spawn"
+            | "exec"
+            | "fork"
+            | "trap"
+            | "test"
+            | "select"
+            | "readline"
+            | "readlines"
             | "rand"
             | "srand"
             | "catch"
@@ -720,7 +728,10 @@ fn b_getlocal(vm: &mut VM, _: u8) -> Value {
             return match crate::host::current_file_path().as_deref() {
                 Some("-e") | Some("-") => new_str(".".to_string()),
                 _ => match crate::host::current_file_dir() {
-                    Some(d) => new_str(d.to_string_lossy().to_string()),
+                    Some(d) => {
+                        let real = std::fs::canonicalize(&d).unwrap_or(d);
+                        new_str(real.to_string_lossy().into_owned())
+                    }
                     None => Value::Undef,
                 },
             }
@@ -857,6 +868,17 @@ fn bareword_call(vm: &mut VM, name: String) -> Value {
         };
     }
     match kernel(&name, &[], None) {
+        // A native class method, called bare in a reopened class or module.
+        Err(e) if soft_miss(&e) && with_host(|h| h.classref_name(&this)).is_some() => {
+            match dispatch(&this, &name, &[], None) {
+                Ok(v) => propagate(vm, v),
+                Err(e) if e.starts_with("undefined method") => {
+                    with_host(|h| h.take_pending_exc());
+                    unknown_name(vm, &name, &this)
+                }
+                Err(e) => abort(vm, e),
+            }
+        }
         Ok(v) => propagate(vm, v),
         // The *soft* "this bareword isn't a method" signal (no exception
         // pending) means nothing in scope answers to the name, which is MRI's
@@ -865,23 +887,31 @@ fn bareword_call(vm: &mut VM, name: String) -> Value {
         // sets a pending exception, and a re-raised NoMethodError's *message*
         // also starts with "undefined method"; those propagate unchanged (bare
         // `raise` re-raising `$!` inside a rescue).
-        Err(e) if e.starts_with("undefined method") && !with_host(|h| h.has_pending_exc()) => {
-            let this = with_host(|h| h.current_self());
-            let sym = with_host(|h| h.new_symbol(&name));
-            abort(
-                vm,
-                raise_exc_with(
-                    "NameError",
-                    &format!(
-                        "undefined local variable or method '{name}' for {}",
-                        receiver_phrase(&this)
-                    ),
-                    &[("name", sym), ("receiver", this.clone())],
-                ),
-            )
-        }
+        Err(e) if soft_miss(&e) => unknown_name(vm, &name, &this),
         Err(e) => abort(vm, e),
     }
+}
+
+/// Whether a Kernel call failed only because nothing answers to the name (no
+/// exception was raised).
+fn soft_miss(e: &str) -> bool {
+    e.starts_with("undefined method") && !with_host(|h| h.has_pending_exc())
+}
+
+/// The NameError for a bare name nothing answers to.
+fn unknown_name(vm: &mut VM, name: &str, this: &Value) -> Value {
+    let sym = with_host(|h| h.new_symbol(name));
+    abort(
+        vm,
+        raise_exc_with(
+            "NameError",
+            &format!(
+                "undefined local variable or method '{name}' for {}",
+                receiver_phrase(this)
+            ),
+            &[("name", sym), ("receiver", this.clone())],
+        ),
+    )
 }
 
 /// If a non-local control signal (a `return` from inside a block) is pending
@@ -1129,12 +1159,12 @@ fn errno_of_class(cls: &str) -> Option<i32> {
 }
 
 /// The platform's `strerror` text for `code` (no `(os error N)` suffix).
-fn strerror_text(code: i32) -> String {
+pub(crate) fn strerror_text(code: i32) -> String {
     let text = std::io::Error::from_raw_os_error(code).to_string();
     text.split(" (os error").next().unwrap_or(&text).to_string()
 }
 
-fn errno_class(code: i32) -> Option<&'static str> {
+pub(crate) fn errno_class(code: i32) -> Option<&'static str> {
     errno_table()
         .iter()
         .find(|(n, _)| *n == code)
@@ -2163,7 +2193,13 @@ fn dispatch_call(name: &str, args: &[Value], block: Option<Value>) -> Result<Val
             return r;
         }
     }
-    kernel(name, args, block)
+    match kernel(name, args, block.clone()) {
+        // A native class method, called bare in a reopened class or module.
+        Err(e) if soft_miss(&e) && with_host(|h| h.classref_name(&this)).is_some() => {
+            dispatch(&this, name, args, block)
+        }
+        r => r,
+    }
 }
 
 /// Gate `Object#method` / `Module#instance_method` on the name actually being
@@ -2479,9 +2515,8 @@ pub(crate) fn dispatch_by_type(
         "Enumerator::Chain" => dispatch_enum_chain(recv, name, args, block),
         "Fiber" => dispatch_fiber(recv, name, args),
         "Thread" => dispatch_thread(recv, name, args),
-        "IO" | "File" => dispatch_io(recv, name, args, block),
-        "TCPServer" => dispatch_tcp_server(recv, name, args, block),
-        "TCPSocket" => dispatch_tcp_socket(recv, name, args, block),
+        "IO" | "File" => crate::io::dispatch_io(recv, name, args, block),
+        "TCPServer" | "TCPSocket" => crate::socket::dispatch(recv, class, name, args, block),
         "SQLite3::Database" => dispatch_sqlite_db(recv, name, args, block),
         "Fiddle::Handle" => dispatch_fiddle_handle(recv, name, args),
         "Fiddle::Function" => dispatch_fiddle_function(recv, name, args),
@@ -3108,7 +3143,7 @@ fn dispatch_resolved(
             };
             if matches!(port, Value::Undef) {
                 let text = dispatch(recv, "to_s", &[], None)?;
-                crate::host::write_stdout(&with_host(|h| h.to_s(&text)));
+                crate::host::write_stdout(&with_host(|h| h.to_s(&text)))?;
             } else {
                 dispatch(&port, "write", std::slice::from_ref(recv), None)?;
             }
@@ -3145,6 +3180,9 @@ fn dispatch_resolved(
         // `dup` makes a fresh shallow copy so mutating the copy does not leak back
         // to the original; the copy is never frozen. `clone` also shallow-copies
         // but preserves the frozen state of the original.
+        "dup" | "clone" if matches!(with_host(|h| h.class_of(recv)).as_str(), "IO" | "File") => {
+            return crate::io::dispatch_io(recv, name, args, block);
+        }
         "dup" => {
             let copy = with_host(|h| h.dup_value(recv));
             run_copy_hook(&copy, recv, "initialize_dup")?;
@@ -3386,24 +3424,11 @@ fn dispatch_resolved(
                 || with_host(|h| h.object_class(recv).is_some())
                 || with_host(|h| h.find_singleton_method(recv, &method).is_some());
             if ruby_defined {
-                let gen = crate::host::eval_erb_with_locals(
-                    "Enumerator.new { |y| __recv.__send__(__meth, *__args) { |*x| y.yield(*x) } }",
-                    vec![
-                        ("__recv".to_string(), recv.clone()),
-                        ("__meth".to_string(), with_host(|h| h.new_symbol(&method))),
-                        ("__args".to_string(), new_arr(rest.clone())),
-                    ],
-                )?;
-                let label = enum_label(recv, &method, &rest);
-                with_host(|h| {
-                    let size = match &block {
-                        Some(b) => GenSize::Call(b.clone(), rest.clone()),
-                        None => GenSize::Fixed(Value::Undef),
-                    };
-                    h.set_generator_size(&gen, size);
-                    h.set_generator_label(&gen, label);
-                });
-                return Ok(gen);
+                let size = match &block {
+                    Some(b) => GenSize::Call(b.clone(), rest.clone()),
+                    None => GenSize::Fixed(Value::Undef),
+                };
+                return method_enumerator(recv, &method, &rest, size);
             }
             let sink = with_host(|h| h.new_enum_sink());
             let ret = if let Some(def) = &user_method {
@@ -4592,47 +4617,29 @@ pub(crate) fn dispatch_classref(
             }
         }
     }
-    // `Mutex.new` / `Thread::Mutex.new` / `Monitor.new` — a lock object. Under the
-    // GVL a critical section with no blocking call is already exclusive, so the
-    // lock is a `locked` flag on the object (see `mutex_method`).
-    if (cls == "Mutex" || cls == "Thread::Mutex" || cls == "Monitor") && name == "new" {
-        return Ok(with_host(|h| {
-            let o = h.new_object(cls);
-            h.set_ivar_of(&o, "__locked", Value::Bool(false));
-            o
-        }));
+    // `Mutex.new` / `Monitor.new` — a lock object (see `thread::mutex_method`).
+    if matches!(cls, "Mutex" | "Thread::Mutex" | "Monitor") && name == "new" {
+        return Ok(with_host(|h| h.new_object(cls)));
     }
-    // `Queue.new` / `SizedQueue.new(cap)` — a thread-safe FIFO. The blocking core
-    // lives in a side table keyed by the object's `__qid` ivar (see `queue_method`).
+    // `Queue.new(items = [])` / `SizedQueue.new(max)`: the contents live in a
+    // side table keyed by the object's `__qid` ivar.
     if matches!(
         cls,
         "Queue" | "Thread::Queue" | "SizedQueue" | "Thread::SizedQueue"
     ) && name == "new"
     {
-        let cap = if cls.ends_with("SizedQueue") {
-            Some(args.first().map(as_i).unwrap_or(0).max(0) as usize)
-        } else {
-            None
-        };
-        let qid = crate::host::new_queue(cap);
+        let sized = cls.ends_with("SizedQueue");
+        let data = crate::thread::new_queue(sized, args)?;
         return Ok(with_host(|h| {
-            let o = h.new_object(if cls.ends_with("SizedQueue") {
-                "SizedQueue"
-            } else {
-                "Queue"
-            });
-            h.set_ivar_of(&o, "__qid", Value::Int(qid as i64));
+            let id = h.queues.len() as i64;
+            h.queues.push(data);
+            let o = h.new_object(if sized { "SizedQueue" } else { "Queue" });
+            h.set_ivar_of(&o, "__qid", Value::Int(id));
             o
         }));
     }
-    // `ConditionVariable.new`.
     if matches!(cls, "ConditionVariable" | "Thread::ConditionVariable") && name == "new" {
-        let cvid = crate::host::new_condvar();
-        return Ok(with_host(|h| {
-            let o = h.new_object("ConditionVariable");
-            h.set_ivar_of(&o, "__cvid", Value::Int(cvid as i64));
-            o
-        }));
+        return Ok(with_host(|h| h.new_object("ConditionVariable")));
     }
     // `Thread` class methods. `Thread.new { }` spawns a real OS thread that runs
     // under the GVL (only one Ruby thread executes at a time, like MRI).
@@ -4641,16 +4648,25 @@ pub(crate) fn dispatch_classref(
             "new" | "start" | "fork" => {
                 let b =
                     block.ok_or_else(|| raise_exc("ThreadError", "must be called with a block"))?;
-                return Ok(crate::host::spawn_thread(b));
+                return crate::host::spawn_thread(b, args.to_vec());
             }
-            "current" | "main" => return Ok(crate::host::current_thread()),
-            // Cooperative-scheduler hints; the GVL already serializes execution.
-            "pass" => return Ok(Value::Undef),
-            "list" => return Ok(new_arr(vec![crate::host::current_thread()])),
+            "current" => return Ok(crate::host::current_thread()),
+            "main" => return Ok(crate::host::main_thread()),
+            // Interrupts are taken only at calls; masking them is not modelled.
+            "handle_interrupt" => {
+                return match block {
+                    Some(b) => call_proc(&b, &[]),
+                    None => Err(raise_exc("ArgumentError", "block is needed.")),
+                }
+            }
             // Anything else (attr_accessor and other Module macros from a
             // `class Thread` reopening, class methods) falls through to the
             // general class-receiver handling below.
-            _ => {}
+            _ => {
+                if let Some(r) = crate::thread::thread_class_method(name, args) {
+                    return r;
+                }
+            }
         }
     }
     // `Random` class methods; `Random.new(seed)` builds an object with its own
@@ -4905,18 +4921,8 @@ pub(crate) fn dispatch_classref(
             _ => {}
         }
     }
-    // `Timeout.timeout(sec, klass = nil, msg = nil) { … }` — runs the block and
-    // returns its value. Wall-clock enforcement (interrupting a running block via
-    // a watcher thread) is not modeled; the common defensive use — where the
-    // block completes well within the limit — works. `sec == nil`/`0` disables it.
     if cls == "Timeout" && name == "timeout" {
-        return match block {
-            Some(b) => {
-                let arg = args.first().cloned().unwrap_or(Value::Undef);
-                call_proc(&b, std::slice::from_ref(&arg))
-            }
-            None => Ok(Value::Undef),
-        };
+        return crate::thread::timeout(args, block);
     }
     // `CGI` module methods used by activesupport's `to_query`/`to_param` and by
     // gems (faraday): URL and HTML escaping.
@@ -5033,6 +5039,25 @@ pub(crate) fn dispatch_classref(
             "ppid" => return Ok(Value::Int(unsafe { libc::getppid() } as i64)),
             "clock_gettime" => return process_clock_gettime(args),
             "last_status" => return Ok(with_host(|h| h.get_global("?"))),
+            _ => {
+                if let Some(r) = crate::process::process_method(name, args, block.clone()) {
+                    return r;
+                }
+            }
+        }
+    }
+    if cls == "Signal" {
+        match name {
+            "trap" => return crate::process::trap(args, block),
+            "list" => return Ok(crate::process::signal_list()),
+            "signame" => {
+                let sig = to_int(args.first().unwrap_or(&Value::Undef))?;
+                return Ok(match crate::process::signal_name(sig as i32) {
+                    Some(s) => new_str(s.to_string()),
+                    None if sig == 0 => new_str("EXIT".to_string()),
+                    None => Value::Undef,
+                });
+            }
             _ => {}
         }
     }
@@ -5582,8 +5607,16 @@ pub(crate) fn dispatch_classref(
     // the path predicates, `open`, `basename`/`dirname`/`extname`/`join`/
     // `expand_path`. `Dir` gets its own class-method dispatcher.
     if cls == "File" || cls == "IO" {
-        if let Some(r) = dispatch_file_class(name, args, block.clone()) {
+        if let Some(r) = crate::io::class_method(cls, name, args, block.clone()) {
             return r;
+        }
+        if cls == "File" {
+            if let Some(r) = crate::file::class_method(name, args) {
+                return r;
+            }
+            if let Some(r) = dispatch_file_class(name, args) {
+                return r;
+            }
         }
     }
     if cls == "Dir" {
@@ -5593,7 +5626,7 @@ pub(crate) fn dispatch_classref(
     }
     // `TCPServer.new([host,] port)` / `TCPSocket.new(host, port)` over std::net.
     if (cls == "TCPServer" || cls == "TCPSocket") && (name == "new" || name == "open") {
-        return tcp_class_new(cls, args, block);
+        return crate::socket::class_new(cls, name, args, block);
     }
     // SQLite3 — real database persistence via a bundled rusqlite. The `SQLite3`
     // module namespace resolves its sub-classes to class refs (mirroring the
@@ -7009,21 +7042,18 @@ pub(crate) fn dispatch_object_native(
             return Ok(r);
         }
     }
-    // Mutex/Monitor: a lock flag; `synchronize` runs the block under the lock.
-    if cls == "Mutex" || cls == "Thread::Mutex" || cls == "Monitor" {
-        if let Some(r) = mutex_method(recv, name, block.clone())? {
+    if matches!(cls, "Mutex" | "Thread::Mutex" | "Monitor") {
+        if let Some(r) = crate::thread::mutex_method(recv, cls, name, args, block.clone())? {
             return Ok(r);
         }
     }
-    // Queue/SizedQueue: thread-safe FIFO with blocking pop/push.
-    if cls == "Queue" || cls == "SizedQueue" {
-        if let Some(r) = queue_method(recv, name, args)? {
+    if matches!(cls, "Queue" | "SizedQueue") {
+        if let Some(r) = crate::thread::queue_method(recv, name, args)? {
             return Ok(r);
         }
     }
-    // ConditionVariable: wait releases the mutex + GVL and parks until signalled.
-    if cls == "ConditionVariable" {
-        if let Some(r) = condvar_method(recv, name, args)? {
+    if matches!(cls, "ConditionVariable" | "MonitorMixin::ConditionVariable") {
+        if let Some(r) = crate::thread::condvar_method(recv, name, args, block.clone())? {
             return Ok(r);
         }
     }
@@ -7582,7 +7612,7 @@ fn with_index_offset(args: &[Value]) -> Result<i64, String> {
     }
 }
 
-fn to_int(v: &Value) -> Result<i64, String> {
+pub(crate) fn to_int(v: &Value) -> Result<i64, String> {
     match v {
         Value::Int(n) => Ok(*n),
         Value::Float(f) => Ok(*f as i64),
@@ -9791,7 +9821,7 @@ fn int_fdiv_double(x: &num_bigint::BigInt, y: &num_bigint::BigInt) -> f64 {
 
 /// `Rational#to_f` — MRI `nurat_to_double`, which is `rb_int_fdiv_double` over
 /// the (already reduced) numerator and denominator.
-fn rational_to_f64(r: &num_rational::BigRational) -> f64 {
+pub(crate) fn rational_to_f64(r: &num_rational::BigRational) -> f64 {
     int_fdiv_double(r.numer(), r.denom())
 }
 
@@ -19383,6 +19413,35 @@ fn yield_pair(block: &Value, k: Value, v: Value) -> Result<Value, String> {
     }
 }
 
+/// The Enumerator over `recv.name(*args)`, which runs only when iterated and
+/// one element at a time.
+fn method_enumerator(
+    recv: &Value,
+    name: &str,
+    args: &[Value],
+    size: GenSize,
+) -> Result<Value, String> {
+    let gen = crate::host::eval_erb_with_locals(
+        "Enumerator.new { |y| __recv.__send__(__meth, *__args) { |*x| y.yield(*x) } }",
+        vec![
+            ("__recv".to_string(), recv.clone()),
+            ("__meth".to_string(), with_host(|h| h.new_symbol(name))),
+            ("__args".to_string(), new_arr(args.to_vec())),
+        ],
+    )?;
+    let label = enum_label(recv, name, args);
+    with_host(|h| {
+        h.set_generator_size(&gen, size);
+        h.set_generator_label(&gen, label);
+    });
+    Ok(gen)
+}
+
+/// The unsized Enumerator a block-less reader (`IO#each_line`) answers.
+pub(crate) fn reader_enumerator(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
+    method_enumerator(recv, name, args, GenSize::Fixed(Value::Undef))
+}
+
 /// Run a generator block, collecting yielded values, stopping once `limit`
 /// values are produced. `usize::MAX` runs the block to completion (finite
 /// generators / `to_a`). The yielder's limiter raises a break signal to unwind
@@ -19598,18 +19657,6 @@ fn dispatch_thread(recv: &Value, name: &str, args: &[Value]) -> Result<Value, St
                 other => dispatch(&store, other, args, None),
             }
         }
-        "join" => {
-            crate::host::thread_join(recv)?;
-            Ok(recv.clone())
-        }
-        "value" => crate::host::thread_join(recv),
-        "alive?" => Ok(Value::Bool(crate::host::thread_alive(recv))),
-        "status" => Ok(if crate::host::thread_alive(recv) {
-            new_str("run".to_string())
-        } else {
-            Value::Bool(false)
-        }),
-        "name" => Ok(Value::Undef),
         // A Thread compares/inspects by identity like any object.
         "inspect" | "to_s" => Ok(new_str(with_host(|h| h.inspect(recv)))),
         // A reopened `class Thread` may add `attr_accessor`s (ActiveSupport's
@@ -19618,6 +19665,9 @@ fn dispatch_thread(recv: &Value, name: &str, args: &[Value]) -> Result<Value, St
         // the Thread class — backed by the `obj_ivars` side table for Thread —
         // before erroring.
         _ => {
+            if let Some(r) = crate::thread::thread_method(recv, name, args) {
+                return r;
+            }
             if let Some((field, is_writer)) = with_host(|h| h.attr_access("Thread", name)) {
                 return Ok(if is_writer {
                     let v = args.first().cloned().unwrap_or(Value::Undef);
@@ -19695,11 +19745,6 @@ fn str_arg(args: &[Value], i: usize) -> String {
         .unwrap_or_default()
 }
 
-/// `IOError` carrying `msg` — the raise form used by closed-stream operations.
-fn io_err(msg: &str) -> String {
-    raise_exc("IOError", msg)
-}
-
 /// Map an `errno`-style host error string into a Ruby `Errno::ENOENT`-shaped
 /// `SystemCallError` message. We don't model the full `Errno` hierarchy, so a
 /// generic `SystemCallError` carries the OS text (faithful message, simpler
@@ -19766,105 +19811,38 @@ fn stop_iteration(recv: &Value) -> String {
     )
 }
 
-/// Class methods shared by `File` and `IO`. Returns `None` for a name this
-/// dispatcher doesn't own (so the caller falls through to the generic path).
-fn dispatch_file_class(
-    name: &str,
-    args: &[Value],
-    block: Option<Value>,
-) -> Option<Result<Value, String>> {
+/// The `File` class methods that work on path text, and those the filesystem
+/// answers through `std::fs`. Returns `None` for a name this dispatcher doesn't
+/// own (so the caller falls through to the generic path).
+fn dispatch_file_class(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
+    // The leading argument is a path: a String, or anything with `to_path`.
+    let takes_path = matches!(
+        name,
+        "ftype"
+            | "split"
+            | "path"
+            | "basename"
+            | "dirname"
+            | "extname"
+            | "expand_path"
+            | "realpath"
+            | "realdirpath"
+            | "absolute_path"
+            | "absolute_path?"
+    );
+    let mut converted;
+    let args = match args.first() {
+        Some(first) if takes_path && with_host(|h| h.as_str(first)).is_none() => {
+            converted = args.to_vec();
+            match crate::io::path_arg(first) {
+                Ok(p) => converted[0] = new_str(p),
+                Err(e) => return Some(Err(e)),
+            }
+            &converted[..]
+        }
+        _ => args,
+    };
     Some(match name {
-        // The file's bytes: UTF-8 text when they are, else a UTF-8 String
-        // holding invalid bytes.
-        "read" => {
-            let path = str_arg(args, 0);
-            match std::fs::read(&path) {
-                Ok(b) => Ok(with_host(|h| h.new_utf8_from_bytes(b))),
-                Err(e) => Err(sys_err("No such file or directory @ rb_sysopen", &path, &e)),
-            }
-        }
-        // `binread(path, length = nil, offset = 0)`: the bytes as ASCII-8BIT.
-        "binread" => {
-            let path = str_arg(args, 0);
-            match std::fs::read(&path) {
-                Ok(b) => {
-                    let off = args
-                        .get(2)
-                        .map_or(0, |v| as_i(v).max(0) as usize)
-                        .min(b.len());
-                    let end = match args.get(1) {
-                        Some(Value::Undef) | None => b.len(),
-                        Some(l) => (off + as_i(l).max(0) as usize).min(b.len()),
-                    };
-                    let s = new_str(bytes_to_binstr(&b[off..end]));
-                    with_host(|h| h.set_string_encoding(&s, "ASCII-8BIT"));
-                    Ok(s)
-                }
-                Err(e) => Err(sys_err("No such file or directory @ rb_sysopen", &path, &e)),
-            }
-        }
-        // A String writes its bytes, anything else its `to_s`; answers the
-        // byte count.
-        "write" | "binwrite" => {
-            let path = str_arg(args, 0);
-            let data = args.get(1).map(out_bytes).unwrap_or_default();
-            match std::fs::write(&path, &data) {
-                Ok(()) => Ok(Value::Int(data.len() as i64)),
-                Err(e) => Err(sys_err("open", &path, &e)),
-            }
-        }
-        "readlines" => {
-            let path = str_arg(args, 0);
-            let chomp = chomp_opt(args);
-            match std::fs::read_to_string(&path) {
-                Ok(s) => Ok(new_arr(file_lines(&s, chomp))),
-                Err(e) => Err(sys_err("No such file or directory @ rb_sysopen", &path, &e)),
-            }
-        }
-        "foreach" => {
-            let path = str_arg(args, 0);
-            let s = match std::fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(e) => {
-                    return Some(Err(sys_err(
-                        "No such file or directory @ rb_sysopen",
-                        &path,
-                        &e,
-                    )))
-                }
-            };
-            let lines = file_lines(&s, chomp_opt(args));
-            match &block {
-                Some(bl) => {
-                    for lv in lines {
-                        if let Err(e) = call_proc(bl, std::slice::from_ref(&lv)) {
-                            return Some(Err(e));
-                        }
-                    }
-                    Ok(Value::Undef)
-                }
-                // Block-less `foreach` yields an Enumerator over the lines.
-                None => Ok(with_host(|h| h.new_enumerator(lines, "each"))),
-            }
-        }
-        "open" => return Some(file_open(args, block)),
-        // `File.new(path, mode = "r")` opens like a block-less `File.open`.
-        "new" if !args.is_empty() => return Some(file_open(args, None)),
-        "exist?" | "exists?" => Ok(Value::Bool(
-            std::path::Path::new(&str_arg(args, 0)).exists(),
-        )),
-        "file?" => Ok(Value::Bool(
-            std::path::Path::new(&str_arg(args, 0)).is_file(),
-        )),
-        "directory?" => Ok(Value::Bool(
-            std::path::Path::new(&str_arg(args, 0)).is_dir(),
-        )),
-        // `symlink?` inspects the link itself (symlink_metadata does not follow).
-        "symlink?" => Ok(Value::Bool(
-            std::fs::symlink_metadata(str_arg(args, 0))
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false),
-        )),
         // `File.ftype` names the entry's type from `lstat` (a symlink is a
         // "link"), the strings `rb_file_ftype` answers.
         "ftype" => {
@@ -19901,18 +19879,6 @@ fn dispatch_file_class(
                 )),
             }
         }
-        // `File.rename(from, to)` answers 0; a failure names both paths.
-        "rename" if args.len() == 2 => {
-            let (from, to) = (str_arg(args, 0), str_arg(args, 1));
-            match std::fs::rename(&from, &to) {
-                Ok(()) => Ok(Value::Int(0)),
-                Err(e) => Err(sys_err(
-                    "No such file or directory @ rb_file_s_rename",
-                    &format!("({from}, {to})"),
-                    &e,
-                )),
-            }
-        }
         "split" => {
             let path = str_arg(args, 0);
             Ok(new_arr(vec![
@@ -19926,84 +19892,6 @@ fn dispatch_file_class(
             Some(s) => Ok(new_str(s)),
             None => dispatch(&args[0], "to_path", &[], None),
         },
-        // `access(2)` against the effective ids, as `rb_eaccess` checks.
-        "readable?" | "writable?" | "executable?" => {
-            let mode = match name {
-                "readable?" => libc::R_OK,
-                "writable?" => libc::W_OK,
-                _ => libc::X_OK,
-            };
-            let ok = std::ffi::CString::new(str_arg(args, 0))
-                .map(|c| unsafe { libc::access(c.as_ptr(), mode) } == 0)
-                .unwrap_or(false);
-            Ok(Value::Bool(ok))
-        }
-        // `File.mtime`/`atime`/`ctime`: the stat time as a local `Time`.
-        "mtime" | "atime" | "ctime" => {
-            use std::os::unix::fs::MetadataExt;
-            let path = str_arg(args, 0);
-            match std::fs::metadata(&path) {
-                Ok(m) => {
-                    let (s, ns) = match name {
-                        "mtime" => (m.mtime(), m.mtime_nsec()),
-                        "atime" => (m.atime(), m.atime_nsec()),
-                        _ => (m.ctime(), m.ctime_nsec()),
-                    };
-                    let unit = with_host(|h| h.new_symbol("nanosecond"));
-                    return time_class_method("at", &[Value::Int(s), Value::Int(ns), unit]);
-                }
-                Err(e) => Err(sys_err(
-                    &format!("No such file or directory @ rb_file_s_{name}"),
-                    &path,
-                    &e,
-                )),
-            }
-        }
-        "identical?" if args.len() == 2 => {
-            use std::os::unix::fs::MetadataExt;
-            let id = |v: &Value| {
-                std::fs::metadata(with_host(|h| h.as_str(v)).unwrap_or_default())
-                    .ok()
-                    .map(|m| (m.dev(), m.ino()))
-            };
-            Ok(Value::Bool(
-                matches!((id(&args[0]), id(&args[1])), (Some(a), Some(b)) if a == b),
-            ))
-        }
-        "size?" => {
-            let path = str_arg(args, 0);
-            Ok(match std::fs::metadata(&path) {
-                Ok(m) if m.len() > 0 => Value::Int(m.len() as i64),
-                _ => Value::Undef,
-            })
-        }
-        "zero?" | "empty?" => Ok(Value::Bool(
-            std::fs::metadata(str_arg(args, 0))
-                .map(|m| m.len() == 0)
-                .unwrap_or(false),
-        )),
-        "size" => {
-            let path = str_arg(args, 0);
-            match std::fs::metadata(&path) {
-                Ok(m) => Ok(Value::Int(m.len() as i64)),
-                Err(e) => Err(sys_err(
-                    "No such file or directory @ rb_file_s_stat",
-                    &path,
-                    &e,
-                )),
-            }
-        }
-        "delete" | "unlink" => {
-            let mut count = 0i64;
-            for a in args {
-                let path = with_host(|h| h.as_str(a)).unwrap_or_default();
-                if let Err(e) = std::fs::remove_file(&path) {
-                    return Some(Err(sys_err("unlink", &path, &e)));
-                }
-                count += 1;
-            }
-            Ok(Value::Int(count))
-        }
         "basename" => {
             let ext = args.get(1).and_then(|a| with_host(|h| h.as_str(a)));
             Ok(new_str(path_basename(&str_arg(args, 0), ext.as_deref())))
@@ -20016,7 +19904,28 @@ fn dispatch_file_class(
             let flags = args.get(2).map(as_i).unwrap_or(0);
             Ok(Value::Bool(file_fnmatch(&pattern, &path, flags)))
         }
-        "dirname" => Ok(new_str(path_dirname(&str_arg(args, 0)))),
+        // `File.dirname(path, level = 1)`: that many components up.
+        "dirname" => {
+            let level = match args.get(1).map(to_int).unwrap_or(Ok(1)) {
+                Ok(n) if n < 0 => {
+                    return Some(Err(raise_exc(
+                        "ArgumentError",
+                        &format!("negative level: {n}"),
+                    )))
+                }
+                Ok(n) => n,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut path = str_arg(args, 0);
+            for _ in 0..level {
+                let up = path_dirname(&path);
+                if up == path {
+                    break;
+                }
+                path = up;
+            }
+            Ok(new_str(path))
+        }
         "extname" => Ok(new_str(path_extname(&str_arg(args, 0)))),
         "join" => Ok(new_str(path_join(args))),
         "expand_path" => {
@@ -20155,552 +20064,6 @@ pub(crate) fn install_native_constants() {
         let i = h.new_complex(Value::Int(0), Value::Int(1));
         h.set_const("Complex::I", i);
     });
-}
-
-/// `File.open(path, mode="r")`. With a block: yields the IO, closes it on exit,
-/// returns the block's value. Without: returns the open IO.
-fn file_open(args: &[Value], block: Option<Value>) -> Result<Value, String> {
-    let path = str_arg(args, 0);
-    let mut opts = std::fs::OpenOptions::new();
-    // An Integer mode is `open(2)` flags (`File::WRONLY | File::CREAT`), with the
-    // permission bits for a created file as the next argument.
-    if let Some(Value::Int(flags)) = args.get(1) {
-        let flags = *flags as libc::c_int;
-        let acc = flags & libc::O_ACCMODE;
-        opts.read(acc == libc::O_RDONLY || acc == libc::O_RDWR)
-            .write(acc == libc::O_WRONLY || acc == libc::O_RDWR);
-        if flags & libc::O_APPEND != 0 {
-            opts.append(true);
-        }
-        if flags & libc::O_TRUNC != 0 {
-            opts.truncate(true);
-        }
-        if flags & libc::O_CREAT != 0 {
-            if flags & libc::O_EXCL != 0 {
-                opts.create_new(true);
-            } else {
-                opts.create(true);
-            }
-        }
-        use std::os::unix::fs::OpenOptionsExt;
-        let rest = libc::O_ACCMODE | libc::O_APPEND | libc::O_TRUNC | libc::O_CREAT | libc::O_EXCL;
-        opts.custom_flags(flags & !rest);
-        if let Some(Value::Int(perm)) = args.get(2) {
-            opts.mode(*perm as u32);
-        }
-        let file = opts
-            .open(&path)
-            .map_err(|e| sys_err("No such file or directory @ rb_sysopen", &path, &e))?;
-        return file_open_with(crate::host::io_alloc_file(file, path), block);
-    }
-    let mode = args
-        .get(1)
-        .and_then(|a| with_host(|h| h.as_str(a)))
-        .unwrap_or_else(|| "r".to_string());
-    match mode.trim_end_matches('b') {
-        "r" | "r+" => {
-            opts.read(true).write(mode.contains('+'));
-        }
-        "w" | "w+" => {
-            opts.write(true)
-                .create(true)
-                .truncate(true)
-                .read(mode.contains('+'));
-        }
-        "a" | "a+" => {
-            opts.append(true).create(true).read(mode.contains('+'));
-        }
-        _ => {
-            opts.read(true);
-        }
-    }
-    let file = opts
-        .open(&path)
-        .map_err(|e| sys_err("No such file or directory @ rb_sysopen", &path, &e))?;
-    file_open_with(crate::host::io_alloc_file(file, path), block)
-}
-
-/// `File.open` once the file is open: run the block over it and close it, or
-/// answer it.
-fn file_open_with(io: Value, block: Option<Value>) -> Result<Value, String> {
-    match block {
-        Some(bl) => {
-            let r = call_proc(&bl, std::slice::from_ref(&io));
-            let _ = crate::host::io_close(&io);
-            r
-        }
-        None => Ok(io),
-    }
-}
-
-/// Instance methods on an `IO`/`File` handle (from `File.open`, or `$stdout`
-/// et al.).
-/// One UTF-8 character from a `File` (`IO#getc`), nil at end of file. A byte
-/// that cannot start a character is answered on its own.
-/// `IO#sync=`: store the truthiness of the argument and answer the argument.
-fn io_sync_assign(recv: &Value, args: &[Value]) -> Result<Value, String> {
-    let v = args.first().cloned().unwrap_or(Value::Undef);
-    crate::host::io_set_sync(recv, with_host(|h| h.truthy(&v)));
-    Ok(v)
-}
-
-fn io_read_char(recv: &Value) -> Result<Option<Value>, String> {
-    let first = crate::host::io_read_bytes(recv, 1).map_err(|e| io_err(&e))?;
-    let Some(&b0) = first.first() else {
-        return Ok(None);
-    };
-    let len = match b0 {
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF7 => 4,
-        _ => 1,
-    };
-    let mut bytes = vec![b0];
-    if len > 1 {
-        bytes.extend(crate::host::io_read_bytes(recv, len - 1).map_err(|e| io_err(&e))?);
-    }
-    Ok(Some(match String::from_utf8(bytes.clone()) {
-        Ok(s) => new_str(s),
-        Err(_) => new_str(bytes_to_binstr(&bytes)),
-    }))
-}
-
-fn dispatch_io(
-    recv: &Value,
-    name: &str,
-    args: &[Value],
-    block: Option<Value>,
-) -> Result<Value, String> {
-    match name {
-        // `IO#printf(fmt, *args)` — `write(format(fmt, *args))`, answering nil.
-        "printf" if !args.is_empty() => {
-            let out = io_printf_text(args)?;
-            crate::host::io_write_str(recv, &out).map_err(|e| io_err(&e))?;
-            Ok(Value::Undef)
-        }
-        "putc" if args.len() == 1 => {
-            let s = putc_text(&args[0])?;
-            crate::host::io_write_str(recv, &s).map_err(|e| io_err(&e))?;
-            Ok(args[0].clone())
-        }
-        "fileno" | "to_i" => Ok(Value::Int(
-            crate::host::io_fd_info(recv).map_err(|e| io_err(&e))?.0,
-        )),
-        // `flock(op)` (`File::LOCK_EX` | `File::LOCK_NB` …): 0, or false when a
-        // non-blocking lock is held elsewhere.
-        "flock" if args.len() == 1 => {
-            let fd = crate::host::io_fd_info(recv).map_err(|e| io_err(&e))?.0 as libc::c_int;
-            let op = as_i(&args[0]) as libc::c_int;
-            // SAFETY: `fd` is this File's open descriptor; flock takes no pointers.
-            if unsafe { libc::flock(fd, op) } == 0 {
-                return Ok(Value::Int(0));
-            }
-            let e = std::io::Error::last_os_error();
-            if op & libc::LOCK_NB != 0 && e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Ok(Value::Bool(false));
-            }
-            Err(sys_err(
-                "flock @ rb_file_flock",
-                &with_host(|h| h.inspect(recv)),
-                &e,
-            ))
-        }
-        "tty?" | "isatty" => Ok(Value::Bool(
-            crate::host::io_fd_info(recv).map_err(|e| io_err(&e))?.1,
-        )),
-        "write" => {
-            let mut total = 0usize;
-            for a in args {
-                let s = out_bytes(a);
-                total += crate::host::io_write_bytes(recv, &s).map_err(|e| io_err(&e))?;
-            }
-            Ok(Value::Int(total as i64))
-        }
-        "<<" => {
-            let s = out_bytes(&args[0]);
-            crate::host::io_write_bytes(recv, &s).map_err(|e| io_err(&e))?;
-            Ok(recv.clone())
-        }
-        "print" => {
-            let mut out = Vec::new();
-            for a in args {
-                out.extend(out_bytes(a));
-            }
-            crate::host::io_write_bytes(recv, &out).map_err(|e| io_err(&e))?;
-            Ok(Value::Undef)
-        }
-        "puts" => {
-            if args.is_empty() {
-                crate::host::io_write_str(recv, "\n").map_err(|e| io_err(&e))?;
-            }
-            for a in args {
-                io_puts_arg(recv, a)?;
-            }
-            Ok(Value::Undef)
-        }
-        // `read(length)` reads at most `length` bytes as a binary String (nil
-        // at end of file); `read` / `read(nil)` reads the rest as text.
-        "read" if args.first().is_some_and(|a| !matches!(a, Value::Undef)) => {
-            let n = to_int(&args[0])?;
-            if n < 0 {
-                return Err(raise_exc(
-                    "ArgumentError",
-                    &format!("negative length {n} given"),
-                ));
-            }
-            let bytes = crate::host::io_read_bytes(recv, n as usize).map_err(|e| io_err(&e))?;
-            if bytes.is_empty() && n > 0 {
-                return Ok(Value::Undef);
-            }
-            let s = new_str(bytes_to_binstr(&bytes));
-            with_host(|h| h.set_string_encoding(&s, "ASCII-8BIT"));
-            Ok(s)
-        }
-        "gets" | "readline" => {
-            let line = crate::host::io_gets(recv).map_err(|e| io_err(&e))?;
-            if matches!(line, Value::Undef) {
-                return if name == "readline" {
-                    Err(raise_exc("EOFError", "end of file reached"))
-                } else {
-                    Ok(line)
-                };
-            }
-            crate::host::io_set_lineno(recv, crate::host::io_lineno(recv) + 1);
-            Ok(line)
-        }
-        "lineno" if args.is_empty() => Ok(Value::Int(crate::host::io_lineno(recv))),
-        "lineno=" if args.len() == 1 => {
-            crate::host::io_set_lineno(recv, to_int(&args[0])?);
-            Ok(args[0].clone())
-        }
-        // Positioning (`rb_io_tell` / `rb_io_seek` / `rb_io_rewind`).
-        "pos" | "tell" if args.is_empty() => {
-            use std::io::Seek;
-            let p =
-                crate::host::io_with_file(recv, |f| f.stream_position()).map_err(|e| io_err(&e))?;
-            Ok(Value::Int(p as i64))
-        }
-        "pos=" | "seek" if !args.is_empty() => {
-            use std::io::{Seek, SeekFrom};
-            let off = to_int(&args[0])?;
-            let whence = match args.get(1) {
-                None => 0,
-                Some(Value::Int(w)) => *w,
-                Some(w) => match name_of(w).as_str() {
-                    "SET" => 0,
-                    "CUR" => 1,
-                    "END" => 2,
-                    other => {
-                        return Err(raise_exc(
-                            "ArgumentError",
-                            &format!("unknown whence: {other}"),
-                        ))
-                    }
-                },
-            };
-            let to = match whence {
-                0 => SeekFrom::Start(off.max(0) as u64),
-                1 => SeekFrom::Current(off),
-                2 => SeekFrom::End(off),
-                w => return Err(raise_exc("ArgumentError", &format!("invalid whence {w}"))),
-            };
-            crate::host::io_with_file(recv, |f| f.seek(to)).map_err(|e| io_err(&e))?;
-            Ok(if name == "seek" {
-                Value::Int(0)
-            } else {
-                args[0].clone()
-            })
-        }
-        "rewind" if args.is_empty() => {
-            use std::io::Seek;
-            crate::host::io_with_file(recv, |f| f.rewind()).map_err(|e| io_err(&e))?;
-            crate::host::io_set_lineno(recv, 0);
-            Ok(Value::Int(0))
-        }
-        "eof?" | "eof" if args.is_empty() => {
-            use std::io::Seek;
-            let at_end = crate::host::io_with_file(recv, |f| {
-                let pos = f.stream_position()?;
-                Ok(pos >= f.metadata()?.len())
-            })
-            .map_err(|e| io_err(&e))?;
-            Ok(Value::Bool(at_end))
-        }
-        // One byte / one character (`rb_io_getbyte` / `rb_io_getc`); the
-        // `read*` forms raise EOFError where these answer nil.
-        "getbyte" | "readbyte" if args.is_empty() => {
-            let b = crate::host::io_read_bytes(recv, 1).map_err(|e| io_err(&e))?;
-            match b.first() {
-                Some(b) => Ok(Value::Int(i64::from(*b))),
-                None if name == "readbyte" => Err(raise_exc("EOFError", "end of file reached")),
-                None => Ok(Value::Undef),
-            }
-        }
-        "getc" | "readchar" if args.is_empty() => match io_read_char(recv)? {
-            Some(c) => Ok(c),
-            None if name == "readchar" => Err(raise_exc("EOFError", "end of file reached")),
-            None => Ok(Value::Undef),
-        },
-        "each_char" | "each_byte" if block.is_some() => {
-            let bl = block.unwrap();
-            loop {
-                let next = if name == "each_char" {
-                    io_read_char(recv)?
-                } else {
-                    crate::host::io_read_bytes(recv, 1)
-                        .map_err(|e| io_err(&e))?
-                        .first()
-                        .map(|b| Value::Int(i64::from(*b)))
-                };
-                let Some(v) = next else { break };
-                call_proc(&bl, &[v])?;
-                if has_pending_signal() {
-                    break;
-                }
-            }
-            Ok(recv.clone())
-        }
-        "read" => {
-            let s = crate::host::io_read_all(recv).map_err(|e| io_err(&e))?;
-            Ok(new_str(s))
-        }
-        "readlines" => {
-            let lines = crate::host::io_readlines(recv).map_err(|e| io_err(&e))?;
-            crate::host::io_set_lineno(recv, crate::host::io_lineno(recv) + lines.len() as i64);
-            Ok(new_arr(chomp_lines(lines, chomp_opt(args))))
-        }
-        "each_line" | "each" => {
-            let lines = chomp_lines(
-                crate::host::io_readlines(recv).map_err(|e| io_err(&e))?,
-                chomp_opt(args),
-            );
-            // Every line read counts toward `lineno`, as `gets` does.
-            crate::host::io_set_lineno(recv, crate::host::io_lineno(recv) + lines.len() as i64);
-            match block {
-                Some(bl) => {
-                    for l in &lines {
-                        call_proc(&bl, std::slice::from_ref(l))?;
-                    }
-                    Ok(recv.clone())
-                }
-                None => Ok(with_host(|h| h.new_enumerator(lines, "each"))),
-            }
-        }
-        "close" => {
-            crate::host::io_close(recv).map_err(|e| io_err(&e))?;
-            Ok(Value::Undef)
-        }
-        "closed?" => Ok(Value::Bool(crate::host::io_closed(recv))),
-        "flush" => {
-            crate::host::io_flush(recv).map_err(|e| io_err(&e))?;
-            Ok(recv.clone())
-        }
-        // MRI's `fsync` flushes and answers 0.
-        "fsync" => {
-            crate::host::io_flush(recv).map_err(|e| io_err(&e))?;
-            Ok(Value::Int(0))
-        }
-        "sync" => Ok(Value::Bool(crate::host::io_sync(recv))),
-        "sync=" => io_sync_assign(recv, args),
-        "inspect" | "to_s" => Ok(new_str(with_host(|h| h.to_s(recv)))),
-        _ => Err(no_method_error(recv, name)),
-    }
-}
-
-// ---- TCP sockets ----------------------------------------------------------
-
-/// Raise a `SocketError` carrying the host-side OS error text.
-fn socket_err(e: &str) -> String {
-    raise_exc("SocketError", e)
-}
-
-/// Parse a TCP port from an Integer or a numeric String argument.
-fn tcp_port_arg(v: &Value) -> Result<u16, String> {
-    match v {
-        Value::Int(n) => {
-            u16::try_from(*n).map_err(|_| raise_exc("SocketError", "invalid port number"))
-        }
-        _ => {
-            let s = with_host(|h| h.as_str(v)).unwrap_or_default();
-            s.trim().parse::<u16>().map_err(|_| {
-                raise_exc(
-                    "SocketError",
-                    &format!("getaddrinfo: Servname not supported for ai_socktype: {s}"),
-                )
-            })
-        }
-    }
-}
-
-/// `TCPServer.new`/`.open` and `TCPSocket.new`/`.open`. For `TCPServer` a block
-/// (`.open`) yields the server and closes it on return; for `TCPSocket` a block
-/// yields the connected socket and closes it on return.
-fn tcp_class_new(cls: &str, args: &[Value], block: Option<Value>) -> Result<Value, String> {
-    let sock = if cls == "TCPServer" {
-        let (host, port) = match args {
-            [p] => ("0.0.0.0".to_string(), tcp_port_arg(p)?),
-            [h, p] => {
-                let host = if matches!(h, Value::Undef) {
-                    "0.0.0.0".to_string()
-                } else {
-                    with_host(|hh| hh.as_str(h)).unwrap_or_else(|| "0.0.0.0".to_string())
-                };
-                (host, tcp_port_arg(p)?)
-            }
-            _ => return Err(raise_exc("ArgumentError", "wrong number of arguments")),
-        };
-        crate::host::tcp_listen(&host, port).map_err(|e| socket_err(&e))?
-    } else {
-        // TCPSocket.new(host, port)
-        let (h, p) = match args {
-            [h, p] => (h, p),
-            _ => return Err(raise_exc("ArgumentError", "wrong number of arguments")),
-        };
-        let host = with_host(|hh| hh.as_str(h)).unwrap_or_default();
-        crate::host::tcp_connect(&host, tcp_port_arg(p)?).map_err(|e| socket_err(&e))?
-    };
-    match block {
-        Some(bl) => {
-            let r = call_proc(&bl, std::slice::from_ref(&sock));
-            let _ = crate::host::tcp_close(&sock);
-            r
-        }
-        None => Ok(sock),
-    }
-}
-
-/// Instance methods on a `TCPServer` handle: `accept`, `addr`, `close`, `closed?`.
-fn dispatch_tcp_server(
-    recv: &Value,
-    name: &str,
-    args: &[Value],
-    block: Option<Value>,
-) -> Result<Value, String> {
-    match name {
-        "accept" => crate::host::tcp_accept(recv).map_err(|e| socket_err(&e)),
-        // `accept_nonblock` is best-effort: with buffered sockets we have no
-        // pending queue to peek, so it behaves like a blocking `accept`.
-        "accept_nonblock" => crate::host::tcp_accept(recv).map_err(|e| socket_err(&e)),
-        "addr" | "local_address" => crate::host::tcp_addr(recv, false).map_err(|e| io_err(&e)),
-        "listen" => Ok(Value::Int(0)),
-        "sync" => Ok(Value::Bool(crate::host::io_sync(recv))),
-        "sync=" => io_sync_assign(recv, args),
-        "close" => {
-            crate::host::tcp_close(recv).map_err(|e| io_err(&e))?;
-            Ok(Value::Undef)
-        }
-        "closed?" => Ok(Value::Bool(crate::host::tcp_closed(recv))),
-        "inspect" | "to_s" => Ok(new_str(with_host(|h| h.to_s(recv)))),
-        _ => {
-            let _ = (args, block);
-            Err(no_method_error(recv, name))
-        }
-    }
-}
-
-/// Instance methods on a `TCPSocket` handle: the read/write surface needed to
-/// serve or issue an HTTP request.
-fn dispatch_tcp_socket(
-    recv: &Value,
-    name: &str,
-    args: &[Value],
-    block: Option<Value>,
-) -> Result<Value, String> {
-    match name {
-        "write" => {
-            let mut total = 0usize;
-            for a in args {
-                let s = display(a);
-                total += crate::host::tcp_write(recv, &s).map_err(|e| io_err(&e))?;
-            }
-            Ok(Value::Int(total as i64))
-        }
-        "<<" => {
-            crate::host::tcp_write(recv, &display(&args[0])).map_err(|e| io_err(&e))?;
-            Ok(recv.clone())
-        }
-        "print" => {
-            let mut out = String::new();
-            for a in args {
-                out.push_str(&display(a));
-            }
-            crate::host::tcp_write(recv, &out).map_err(|e| io_err(&e))?;
-            Ok(Value::Undef)
-        }
-        "puts" => {
-            if args.is_empty() {
-                crate::host::tcp_write(recv, "\n").map_err(|e| io_err(&e))?;
-            }
-            for a in args {
-                tcp_puts_arg(recv, a)?;
-            }
-            Ok(Value::Undef)
-        }
-        "gets" => crate::host::tcp_gets(recv).map_err(|e| io_err(&e)),
-        "read" => {
-            let n = args.first().and_then(int_arg).map(|n| n.max(0) as usize);
-            crate::host::tcp_read(recv, n).map_err(|e| io_err(&e))
-        }
-        "readpartial" => {
-            let n = args.first().and_then(int_arg).unwrap_or(0).max(0) as usize;
-            match crate::host::tcp_readpartial(recv, n).map_err(|e| io_err(&e))? {
-                Some(v) => Ok(v),
-                None => Err(raise_exc("EOFError", "end of file reached")),
-            }
-        }
-        "read_nonblock" => {
-            let n = args.first().and_then(int_arg).unwrap_or(0).max(0) as usize;
-            match crate::host::tcp_read_nonblock(recv, n) {
-                Ok(Some(v)) => Ok(v),
-                Ok(None) => Err(raise_exc("EOFError", "end of file reached")),
-                Err(e) if e == "__EAGAIN__" => Err(raise_exc(
-                    "IO::EAGAINWaitReadable",
-                    "Resource temporarily unavailable - read would block",
-                )),
-                Err(e) => Err(io_err(&e)),
-            }
-        }
-        "each_line" | "each" => {
-            let mut results = Vec::new();
-            loop {
-                match crate::host::tcp_gets(recv).map_err(|e| io_err(&e))? {
-                    Value::Undef => break,
-                    line => match &block {
-                        Some(bl) => {
-                            call_proc(bl, std::slice::from_ref(&line))?;
-                        }
-                        None => results.push(line),
-                    },
-                }
-            }
-            match block {
-                Some(_) => Ok(recv.clone()),
-                None => Ok(with_host(|h| h.new_enumerator(results, "each"))),
-            }
-        }
-        "addr" | "local_address" => crate::host::tcp_addr(recv, false).map_err(|e| io_err(&e)),
-        "peeraddr" | "remote_address" => crate::host::tcp_addr(recv, true).map_err(|e| io_err(&e)),
-        "flush" => Ok(recv.clone()),
-        "fsync" => Ok(Value::Int(0)),
-        "sync" => Ok(Value::Bool(crate::host::io_sync(recv))),
-        "sync=" => io_sync_assign(recv, args),
-        "close" | "close_write" | "close_read" => {
-            crate::host::tcp_close(recv).map_err(|e| io_err(&e))?;
-            Ok(Value::Undef)
-        }
-        "closed?" => Ok(Value::Bool(crate::host::tcp_closed(recv))),
-        "inspect" | "to_s" => Ok(new_str(with_host(|h| h.to_s(recv)))),
-        _ => Err(no_method_error(recv, name)),
-    }
-}
-
-/// `TCPSocket#puts` for one argument: arrays flatten; scalars get a trailing
-/// `\n` only if their string form lacks one (mirrors `io_puts_arg`).
-fn tcp_puts_arg(recv: &Value, v: &Value) -> Result<(), String> {
-    let mut s = String::new();
-    puts_text(v, &mut s, &mut Vec::new());
-    crate::host::tcp_write(recv, &s).map_err(|e| io_err(&e))?;
-    Ok(())
 }
 
 // ---- SQLite3::Database ------------------------------------------------------
@@ -21316,16 +20679,6 @@ fn dispatch_fiddle_pointer(recv: &Value, name: &str, args: &[Value]) -> Result<V
     }
 }
 
-/// `IO#puts` for one argument: arrays flatten (each element on its own line),
-/// scalars get a trailing `\n` only if their string form lacks one. An empty
-/// Array writes nothing: `puts []` is silent in MRI 4, where it was one newline.
-fn io_puts_arg(recv: &Value, v: &Value) -> Result<(), String> {
-    let mut s = Vec::new();
-    puts_bytes(v, &mut s, &mut Vec::new());
-    crate::host::io_write_bytes(recv, &s).map_err(|e| io_err(&e))?;
-    Ok(())
-}
-
 /// Class methods on `Dir`. Returns `None` for names it doesn't own.
 /// `ENV` — the process environment surfaced as a hash-like object over
 /// `std::env`. Keys and values are strings; a `nil` value deletes.
@@ -21441,24 +20794,111 @@ fn dispatch_dir_class(
             Err(e) => Err(raise_exc("SystemCallError", &e.to_string())),
         },
         "glob" | "[]" => {
-            let pat = str_arg(args, 0);
-            Ok(new_arr(dir_glob(&pat).into_iter().map(new_str).collect()))
+            let opts = args
+                .last()
+                .filter(|v| with_host(|h| h.as_hash(v)).is_some());
+            let base = match opts.and_then(|o| sym_opt(o, "base")) {
+                None | Some(Value::Undef) => None,
+                Some(b) => match crate::io::path_arg(&b) {
+                    Ok(p) => Some(p),
+                    Err(e) => return Some(Err(e)),
+                },
+            };
+            let mut flags = 0;
+            let mut patterns = Vec::new();
+            for (i, a) in args.iter().enumerate() {
+                match a {
+                    Value::Int(n) if i > 0 => flags = *n,
+                    _ if opts == Some(a) => {}
+                    _ => {
+                        let items = with_host(|h| h.as_array(a)).unwrap_or_else(|| vec![a.clone()]);
+                        for p in items {
+                            match crate::io::path_arg(&p) {
+                                Ok(p) => patterns.push(p),
+                                Err(e) => return Some(Err(e)),
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(f) = opts
+                .and_then(|o| sym_opt(o, "flags"))
+                .as_ref()
+                .and_then(int_arg)
+            {
+                flags = f;
+            }
+            let found = patterns
+                .iter()
+                .flat_map(|p| dir_glob(p, base.as_deref(), flags));
+            let found: Vec<Value> = found.map(new_str).collect();
+            match block {
+                Some(b) => {
+                    for f in found {
+                        if let Err(e) = call_proc(&b, &[f]) {
+                            return Some(Err(e));
+                        }
+                        if has_pending_signal() {
+                            break;
+                        }
+                    }
+                    Ok(Value::Undef)
+                }
+                None => Ok(new_arr(found)),
+            }
         }
-        "entries" => {
-            let path = str_arg(args, 0);
-            match std::fs::read_dir(&path) {
+        "entries" | "new" | "open" => {
+            let path = match args.first().map(crate::io::path_arg) {
+                Some(Ok(p)) => p,
+                Some(Err(e)) => return Some(Err(e)),
+                None => {
+                    return Some(Err(raise_exc(
+                        "ArgumentError",
+                        "wrong number of arguments (given 0, expected 1)",
+                    )))
+                }
+            };
+            let entries = match std::fs::read_dir(&path) {
                 Ok(rd) => {
                     let mut names: Vec<String> = vec![".".to_string(), "..".to_string()];
                     for e in rd.flatten() {
                         names.push(e.file_name().to_string_lossy().into_owned());
                     }
-                    Ok(new_arr(names.into_iter().map(new_str).collect()))
+                    new_arr(names.into_iter().map(new_str).collect())
                 }
-                Err(e) => Err(sys_err(
-                    "No such file or directory @ dir_initialize",
-                    &path,
-                    &e,
-                )),
+                Err(e) => return Some(Err(sys_err("open @ dir_initialize", &path, &e))),
+            };
+            if name == "entries" {
+                return Some(Ok(entries));
+            }
+            let dir = with_host(|h| {
+                let d = h.new_object("Dir");
+                let path = h.new_string(path);
+                h.set_ivar_of(&d, "__path", path);
+                h.set_ivar_of(&d, "__entries", entries);
+                h.set_ivar_of(&d, "__pos", Value::Int(0));
+                d
+            });
+            match block.filter(|_| name == "open") {
+                Some(b) => {
+                    let r = call_proc(&b, std::slice::from_ref(&dir));
+                    with_host(|h| h.set_ivar_of(&dir, "__closed", Value::Bool(true)));
+                    r
+                }
+                None => Ok(dir),
+            }
+        }
+        "foreach" => {
+            let all = match dispatch_dir_class("entries", args, None)? {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            match block {
+                Some(_) => match dispatch(&all, "each", &[], block) {
+                    Ok(_) => Ok(Value::Undef),
+                    e => e,
+                },
+                None => dispatch(&all, "each", &[], None),
             }
         }
         // `children` / `each_child`: the entries without `.` and `..`, in
@@ -21507,16 +20947,18 @@ fn dispatch_dir_class(
         )),
         "mkdir" => {
             let path = str_arg(args, 0);
-            match std::fs::create_dir(&path) {
+            let perm = args.get(1).and_then(int_arg).unwrap_or(0o777) as u32;
+            use std::os::unix::fs::DirBuilderExt;
+            match std::fs::DirBuilder::new().mode(perm).create(&path) {
                 Ok(()) => Ok(Value::Int(0)),
-                Err(e) => Err(sys_err("mkdir", &path, &e)),
+                Err(e) => Err(sys_err("mkdir @ dir_s_mkdir", &path, &e)),
             }
         }
         "rmdir" | "delete" | "unlink" => {
             let path = str_arg(args, 0);
             match std::fs::remove_dir(&path) {
                 Ok(()) => Ok(Value::Int(0)),
-                Err(e) => Err(sys_err("rmdir", &path, &e)),
+                Err(e) => Err(sys_err("rmdir @ dir_s_rmdir", &path, &e)),
             }
         }
         "chdir" => {
@@ -21525,15 +20967,15 @@ fn dispatch_dir_class(
             } else {
                 str_arg(args, 0)
             };
+            let prev = std::env::current_dir().ok();
             if let Err(e) = std::env::set_current_dir(&path) {
-                return Some(Err(sys_err("chdir", &path, &e)));
+                return Some(Err(sys_err("chdir @ dir_chdir0", &path, &e)));
             }
             match &block {
                 // Block form: run the block in the new cwd, restore afterwards,
                 // return the block's value.
                 Some(bl) => {
-                    let prev = std::env::current_dir().ok();
-                    let r = call_proc(bl, &[]);
+                    let r = call_proc(bl, &[new_str(path)]);
                     if let Some(p) = prev {
                         let _ = std::env::set_current_dir(p);
                     }
@@ -21598,19 +21040,31 @@ fn dispatch_dir_class(
 /// files are excluded from `*`/`?`/`[..]` (MRI default). The `glob` crate has no
 /// brace support, so `brace_expand` handles it. Paths stay relative when the
 /// pattern is relative.
-fn dir_glob(pattern: &str) -> Vec<String> {
+fn dir_glob(pattern: &str, base: Option<&str>, flags: i64) -> Vec<String> {
     use glob::{glob_with, MatchOptions};
     let opts = MatchOptions {
         case_sensitive: true,
         require_literal_separator: true,
-        require_literal_leading_dot: true,
+        // `File::FNM_DOTMATCH`
+        require_literal_leading_dot: flags & 4 == 0,
     };
+    let root = base
+        .filter(|b| !b.is_empty() && !pattern.starts_with('/'))
+        .map(|b| format!("{}/", b.trim_end_matches('/')));
     let mut out: Vec<String> = Vec::new();
     for pat in brace_expand(pattern) {
         let mut group: Vec<String> = Vec::new();
-        if let Ok(paths) = glob_with(&pat, opts) {
+        let full = match &root {
+            Some(r) => format!("{}{pat}", glob::Pattern::escape(r)),
+            None => pat,
+        };
+        if let Ok(paths) = glob_with(&full, opts) {
             for entry in paths.flatten() {
-                group.push(entry.to_string_lossy().into_owned());
+                let found = entry.to_string_lossy().into_owned();
+                group.push(match root.as_deref().and_then(|r| found.strip_prefix(r)) {
+                    Some(rest) => rest.to_string(),
+                    None => found,
+                });
             }
         }
         group.sort();
@@ -22177,10 +21631,17 @@ enum Stream {
         feed: Value,
     },
     Count(i64),
+    /// Another stream's elements, each paired with its index or an object.
+    Paired(Box<Stream>, Derive),
 }
 
 impl Stream {
     fn generator(gblock: &Value) -> Self {
+        if let Some((src, kind @ (Derive::WithIndex(_) | Derive::WithObject(_)))) =
+            with_host(|h| h.derive_parts(gblock))
+        {
+            return Stream::Paired(Box::new(Stream::generator(&src)), kind);
+        }
         Stream::Gen {
             fiber: crate::host::new_fiber(gblock.clone()),
             started: false,
@@ -22191,8 +21652,20 @@ impl Stream {
 
     /// Hand the body's pending `y.yield` its answer for the next resume.
     fn feed(&mut self, v: Value) {
-        if let Stream::Gen { feed, .. } = self {
-            *feed = v;
+        match self {
+            Stream::Gen { feed, .. } => *feed = v,
+            Stream::Count(_) => {}
+            Stream::Paired(inner, _) => inner.feed(v),
+        }
+    }
+
+    /// What the walked source evaluated to, once it has ended; a Range has
+    /// nothing of its own to answer.
+    fn result(self) -> Option<Value> {
+        match self {
+            Stream::Gen { result, .. } => Some(result.unwrap_or(Value::Undef)),
+            Stream::Count(_) => None,
+            Stream::Paired(inner, _) => inner.result(),
         }
     }
 
@@ -22204,6 +21677,21 @@ impl Stream {
                 *i += 1;
                 Ok(Some(v))
             }
+            Stream::Paired(inner, kind) => Ok(inner.pull()?.map(|v| {
+                let second = match kind {
+                    Derive::WithIndex(i) => {
+                        *i += 1;
+                        Value::Int(*i - 1)
+                    }
+                    Derive::WithObject(o) => o.clone(),
+                    _ => Value::Undef,
+                };
+                with_host(|h| {
+                    let pair = h.new_array(vec![v, second]);
+                    h.mark_multi_yield(&pair);
+                    pair
+                })
+            })),
             Stream::Gen {
                 result: Some(_), ..
             } => Ok(None),
@@ -22238,7 +21726,9 @@ impl Stream {
 fn is_stream_consumer(name: &str, args: &[Value], block: bool) -> bool {
     match name {
         "each" | "each_entry" | "find" | "detect" | "take_while" | "each_with_index"
-        | "each_with_object" | "each_slice" | "each_cons" => block,
+        | "with_index" | "each_with_object" | "each_slice" | "each_cons" | "select" | "filter"
+        | "reject" => block,
+        _ if BLOCK_RESULT_CONSUMERS.contains(&name) => block,
         "find_index" => block || args.len() == 1,
         "include?" | "member?" => args.len() == 1,
         "any?" | "all?" | "none?" | "one?" => true,
@@ -22268,7 +21758,7 @@ fn stream_consume(
     let spread = matches!(
         name,
         "each" | "take_while" | "find_index" | "any?" | "all?" | "none?" | "one?"
-    );
+    ) || BLOCK_RESULT_CONSUMERS.contains(&name);
     let call = |b: &Value, x: &Value| -> Result<Value, String> {
         match with_host(|h| h.as_array(x)).filter(|_| spread && with_host(|h| h.is_multi_yield(x)))
         {
@@ -22278,6 +21768,11 @@ fn stream_consume(
     };
     let truthy = |v: &Value| with_host(|h| h.truthy(v));
     let mut kept: Vec<Value> = Vec::new();
+    let offset = if name == "with_index" {
+        with_index_offset(args)?
+    } else {
+        0
+    };
     let mut index: i64 = 0;
     let mut hits = 0usize;
     while let Some(x) = src.pull()? {
@@ -22289,10 +21784,10 @@ fn stream_consume(
                 }
                 None
             }
-            "each_with_index" => {
-                block
-                    .map(|b| call_proc(b, &[x.clone(), Value::Int(index)]))
-                    .transpose()?;
+            "each_with_index" | "with_index" => {
+                if let Some(b) = block {
+                    src.feed(call_proc(b, &[x.clone(), Value::Int(offset + index)])?);
+                }
                 None
             }
             "each_with_object" => {
@@ -22334,6 +21829,31 @@ fn stream_consume(
                     Some(new_arr(std::mem::take(&mut kept)))
                 }
             }
+            "map" | "collect" => {
+                kept.push(call(block.unwrap(), &x)?);
+                None
+            }
+            "flat_map" | "collect_concat" => {
+                let r = call(block.unwrap(), &x)?;
+                match with_host(|h| h.as_array(&r)) {
+                    Some(xs) => kept.extend(xs),
+                    None => kept.push(r),
+                }
+                None
+            }
+            "filter_map" => {
+                let r = call(block.unwrap(), &x)?;
+                if truthy(&r) {
+                    kept.push(r);
+                }
+                None
+            }
+            "select" | "filter" | "reject" => {
+                if truthy(&call(block.unwrap(), &x)?) == (name != "reject") {
+                    kept.push(x);
+                }
+                None
+            }
             "include?" | "member?" => {
                 with_host(|h| h.rb_equal(&x, &args[0])).then_some(Value::Bool(true))
             }
@@ -22365,10 +21885,7 @@ fn stream_consume(
     Ok(match name {
         // `Enumerator#each_with_index` is `with_index`, which answers what the
         // underlying `each` did; Range's is Enumerable's, which answers self.
-        "each" | "each_with_index" => match src {
-            Stream::Gen { result, .. } => result.unwrap_or(Value::Undef),
-            Stream::Count(_) => recv.clone(),
-        },
+        "each" | "each_with_index" | "with_index" => src.result().unwrap_or_else(|| recv.clone()),
         "each_entry" | "each_slice" | "each_cons" => {
             // A short final slice is still handed to the block.
             if name == "each_slice" && !kept.is_empty() {
@@ -22383,7 +21900,8 @@ fn stream_consume(
             Some(ifnone) if !matches!(ifnone, Value::Undef) => call_proc(ifnone, &[])?,
             _ => Value::Undef,
         },
-        "take_while" => new_arr(kept),
+        "take_while" | "select" | "filter" | "reject" => new_arr(kept),
+        _ if BLOCK_RESULT_CONSUMERS.contains(&name) => new_arr(kept),
         "find_index" => Value::Undef,
         "include?" | "member?" | "any?" => Value::Bool(false),
         "one?" => Value::Bool(hits == 1),
@@ -22990,7 +22508,7 @@ fn time_now(zone: crate::rtime::Zone) -> crate::rtime::RTime {
 }
 
 /// `Time.at`/`now`/`utc`/`gm`/`local`/`mktime`/`new`. `None` for any other name.
-fn time_class_method(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
+pub(crate) fn time_class_method(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
     use crate::rtime::{RTime, Zone};
     let new = |t: RTime| Ok(with_host(|h| h.new_rtime(t)));
     let run = || -> Result<Value, String> {
@@ -27572,7 +27090,7 @@ fn dispatch_regexp(
 
 /// The name Ruby reports for a value in a `can't convert X into ...` TypeError:
 /// the literals `nil`/`true`/`false`, else the class name.
-fn type_name_for(v: &Value) -> String {
+pub(crate) fn type_name_for(v: &Value) -> String {
     match v {
         Value::Undef => "nil".to_string(),
         Value::Bool(true) => "true".to_string(),
@@ -27780,47 +27298,10 @@ fn split_exception_kwarg(args: &[Value]) -> (Vec<Value>, bool) {
     }
 }
 
-/// The signal names `Process::Status#inspect` spells (`SIGTERM`), keyed by the
-/// platform's own numbers (they differ between Linux and macOS).
-fn signal_name(sig: i32) -> Option<&'static str> {
-    const TABLE: &[(i32, &str)] = &[
-        (libc::SIGHUP, "HUP"),
-        (libc::SIGINT, "INT"),
-        (libc::SIGQUIT, "QUIT"),
-        (libc::SIGILL, "ILL"),
-        (libc::SIGTRAP, "TRAP"),
-        (libc::SIGABRT, "ABRT"),
-        (libc::SIGBUS, "BUS"),
-        (libc::SIGFPE, "FPE"),
-        (libc::SIGKILL, "KILL"),
-        (libc::SIGUSR1, "USR1"),
-        (libc::SIGSEGV, "SEGV"),
-        (libc::SIGUSR2, "USR2"),
-        (libc::SIGPIPE, "PIPE"),
-        (libc::SIGALRM, "ALRM"),
-        (libc::SIGTERM, "TERM"),
-        (libc::SIGCHLD, "CHLD"),
-        (libc::SIGCONT, "CONT"),
-        (libc::SIGSTOP, "STOP"),
-        (libc::SIGTSTP, "TSTP"),
-        (libc::SIGTTIN, "TTIN"),
-        (libc::SIGTTOU, "TTOU"),
-        (libc::SIGURG, "URG"),
-        (libc::SIGXCPU, "XCPU"),
-        (libc::SIGXFSZ, "XFSZ"),
-        (libc::SIGVTALRM, "VTALRM"),
-        (libc::SIGPROF, "PROF"),
-        (libc::SIGWINCH, "WINCH"),
-        (libc::SIGIO, "IO"),
-        (libc::SIGSYS, "SYS"),
-    ];
-    TABLE.iter().find(|(n, _)| *n == sig).map(|(_, s)| *s)
-}
-
 /// `pst_message` without its `pid N` prefix: ` exit 3`, ` SIGTERM (signal 15)`,
 /// ` stopped SIGSTOP (signal 17)`, from a raw wait status.
-fn wait_status_message(raw: i32) -> String {
-    let sig_text = |sig: i32| match signal_name(sig) {
+pub(crate) fn wait_status_message(raw: i32) -> String {
+    let sig_text = |sig: i32| match crate::process::signal_name(sig) {
         Some(name) => format!("SIG{name} (signal {sig})"),
         None => format!("signal {sig}"),
     };
@@ -27840,7 +27321,7 @@ fn wait_status_message(raw: i32) -> String {
 
 /// Record a finished child as `$?`, a `Process::Status` (the class is declared
 /// in the prelude; its readers decode `@__status`, the raw wait status).
-fn set_last_status(pid: u32, raw: i32) {
+pub(crate) fn set_last_status(pid: u32, raw: i32) {
     with_host(|h| {
         let st = h.new_object("Process::Status");
         h.set_ivar_of(&st, "__pid", Value::Int(i64::from(pid)));
@@ -27850,279 +27331,6 @@ fn set_last_status(pid: u32, raw: i32) {
         h.set_ivar_of(&st, "__message", text);
         h.set_global("?", st);
     });
-}
-
-/// A String argument of a process call, as the exact bytes the OS receives,
-/// or MRI's implicit-conversion TypeError.
-fn command_arg(v: &Value) -> Result<std::ffi::OsString, String> {
-    use std::os::unix::ffi::OsStringExt;
-    match with_host(|h| h.as_str(v).map(|_| h.string_bytes(v))) {
-        Some(bytes) => Ok(std::ffi::OsString::from_vec(bytes)),
-        None => Err(raise_exc(
-            "TypeError",
-            &format!("no implicit conversion of {} into String", type_name_for(v)),
-        )),
-    }
-}
-
-/// The Errno exception for a command that could not be executed:
-/// `No such file or directory - prog`.
-fn exec_error(prog: &str, e: &std::io::Error) -> String {
-    let code = e.raw_os_error().unwrap_or(libc::ENOENT);
-    raise_exc_with(
-        errno_class(code).unwrap_or("SystemCallError"),
-        &format!("{} - {prog}", strerror_text(code)),
-        &[("errno", Value::Int(i64::from(code)))],
-    )
-}
-
-/// A parsed `system` / `` ` `` command: environment changes, the program and
-/// its arguments, and the options `system` honours.
-struct ProcessCommand {
-    env: Vec<(String, Option<std::ffi::OsString>)>,
-    /// The program and its arguments. One element holding the whole line when
-    /// it goes through `/bin/sh -c`.
-    argv: Vec<std::ffi::OsString>,
-    shell: bool,
-    chdir: Option<std::ffi::OsString>,
-    exception: bool,
-}
-
-impl ProcessCommand {
-    /// Parse `[env,] command... [, options]` (process.c `rb_exec_getargs`).
-    /// A single command string runs through `/bin/sh -c` only when it needs a
-    /// shell — a metacharacter, a leading `NAME=value`, or a shell reserved word
-    /// or special builtin first (`rb_exec_fillarg`); otherwise it is split on
-    /// whitespace and executed directly, so a missing program is ENOENT, not
-    /// sh's exit 127.
-    fn parse(args: &[Value]) -> Result<Self, String> {
-        let mut args = args;
-        let mut env = Vec::new();
-        if let Some(map) = args.first().and_then(|a| with_host(|h| h.as_hash(a))) {
-            for (k, v) in map {
-                let key = match k {
-                    crate::host::RKey::Str(s) | crate::host::RKey::ByteStr(s, _) => s,
-                    _ => return Err(raise_exc("TypeError", "no implicit conversion into String")),
-                };
-                let val = match v {
-                    Value::Undef => None,
-                    v => Some(command_arg(&v)?),
-                };
-                env.push((key, val));
-            }
-            args = &args[1..];
-        }
-        let mut chdir = None;
-        let mut exception = false;
-        if let Some(map) = args.last().and_then(|a| with_host(|h| h.as_hash(a))) {
-            for (k, v) in map {
-                let crate::host::RKey::Sym(key) = k else {
-                    return Err(raise_exc("TypeError", "no implicit conversion into String"));
-                };
-                match key.as_str() {
-                    "exception" => exception = with_host(|h| h.truthy(&v)),
-                    "chdir" => chdir = Some(command_arg(&v)?),
-                    "in" | "out" | "err" | "umask" | "pgroup" | "unsetenv_others"
-                    | "close_others" | "rlimit_core" | "new_pgroup" => {
-                        return Err(raise_exc(
-                            "NotImplementedError",
-                            &format!("exec option :{key} is not supported"),
-                        ))
-                    }
-                    _ => {
-                        return Err(raise_exc(
-                            "ArgumentError",
-                            &format!("wrong exec option symbol: {key}"),
-                        ))
-                    }
-                }
-            }
-            args = &args[..args.len() - 1];
-        }
-        if args.is_empty() {
-            return Err(raise_exc(
-                "ArgumentError",
-                "wrong number of arguments (given 0, expected 1+)",
-            ));
-        }
-        let strs = args
-            .iter()
-            .map(command_arg)
-            .collect::<Result<Vec<_>, _>>()?;
-        let (argv, shell) = if strs.len() == 1 {
-            use std::os::unix::ffi::{OsStrExt, OsStringExt};
-            let bytes = strs[0].as_bytes();
-            let line = &bytes[bytes.iter().take_while(|b| b.is_ascii_whitespace()).count()..];
-            if needs_shell(line) {
-                (vec![std::ffi::OsString::from_vec(line.to_vec())], true)
-            } else {
-                let words = line
-                    .split(u8::is_ascii_whitespace)
-                    .filter(|w| !w.is_empty())
-                    .map(|w| std::ffi::OsString::from_vec(w.to_vec()));
-                (words.collect(), false)
-            }
-        } else {
-            (strs, false)
-        };
-        Ok(Self {
-            env,
-            argv,
-            shell,
-            chdir,
-            exception,
-        })
-    }
-
-    /// The program name an exec failure reports.
-    fn prog(&self) -> String {
-        self.argv
-            .first()
-            .map_or_else(String::new, |p| p.to_string_lossy().into_owned())
-    }
-
-    /// The `std::process::Command` for this line, or `None` when there is no
-    /// program to run (an empty command string).
-    fn build(&self) -> Option<std::process::Command> {
-        let mut cmd = if self.shell {
-            let mut c = std::process::Command::new("/bin/sh");
-            c.arg("-c").arg(&self.argv[0]);
-            c
-        } else {
-            let (prog, rest) = self.argv.split_first()?;
-            let mut c = std::process::Command::new(prog);
-            c.args(rest);
-            c
-        };
-        for (k, v) in &self.env {
-            match v {
-                Some(v) => cmd.env(k, v),
-                None => cmd.env_remove(k),
-            };
-        }
-        if let Some(dir) = &self.chdir {
-            cmd.current_dir(dir);
-        }
-        Some(cmd)
-    }
-}
-
-/// Whether a one-string command must go through `/bin/sh` (`rb_exec_fillarg`).
-fn needs_shell(line: &[u8]) -> bool {
-    const META: &[u8] = b"*?{}[]<>()~&|\\$;'`\"\n#";
-    const SHELL_WORDS: &[&str] = &[
-        "case", "do", "done", "elif", "else", "esac", "fi", "for", "if", "in", "then", "until",
-        "while", "!", ".", ":", "break", "continue", "eval", "exec", "exit", "export", "readonly",
-        "return", "set", "shift", "times", "trap", "unset",
-    ];
-    if line.iter().any(|b| META.contains(b)) {
-        return true;
-    }
-    let first = line
-        .split(u8::is_ascii_whitespace)
-        .next()
-        .unwrap_or_default();
-    first.contains(&b'=') || SHELL_WORDS.iter().any(|w| w.as_bytes() == first)
-}
-
-/// Record the outcome of a command that could not be executed at all: MRI's
-/// forked child exits 127 when its `exec` fails.
-fn set_exec_failed_status() {
-    set_last_status(0, 127 << 8);
-}
-
-/// `` Kernel#` `` (also `%x(…)` and `` <<`CMD` ``): run the command with stdin
-/// and stderr inherited, answer its standard output, and set `$?`.
-fn kernel_backtick(args: &[Value]) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err(raise_exc(
-            "ArgumentError",
-            &format!(
-                "wrong number of arguments (given {}, expected 1)",
-                args.len()
-            ),
-        ));
-    }
-    let pc = ProcessCommand::parse(args)?;
-    let spawned = pc.build().map(|mut cmd| {
-        cmd.stdin(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-    });
-    let child = match spawned {
-        Some(Ok(child)) => child,
-        Some(Err(e)) => {
-            set_exec_failed_status();
-            return Err(exec_error(&pc.prog(), &e));
-        }
-        None => {
-            set_exec_failed_status();
-            let e = std::io::Error::from_raw_os_error(libc::ENOENT);
-            return Err(exec_error("", &e));
-        }
-    };
-    let pid = child.id();
-    let out = child
-        .wait_with_output()
-        .map_err(|e| exec_error(&pc.prog(), &e))?;
-    use std::os::unix::process::ExitStatusExt;
-    set_last_status(pid, out.status.into_raw());
-    Ok(with_host(|h| h.new_utf8_from_bytes(out.stdout)))
-}
-
-/// `Kernel#system`: run the command with all three streams inherited. Answers
-/// true for exit 0, false for any other finish, nil when it could not run; with
-/// `exception: true` the last two raise instead.
-fn kernel_system(args: &[Value]) -> Result<Value, String> {
-    let pc = ProcessCommand::parse(args)?;
-    let status = match pc.build().map(|mut cmd| cmd.spawn()) {
-        Some(Ok(mut child)) => {
-            let pid = child.id();
-            let status = child.wait().map_err(|e| exec_error(&pc.prog(), &e))?;
-            use std::os::unix::process::ExitStatusExt;
-            set_last_status(pid, status.into_raw());
-            status
-        }
-        Some(Err(e)) => {
-            set_exec_failed_status();
-            return if pc.exception {
-                Err(exec_error(&pc.prog(), &e))
-            } else {
-                Ok(Value::Undef)
-            };
-        }
-        None => {
-            set_exec_failed_status();
-            return if pc.exception {
-                Err(exec_error(
-                    "",
-                    &std::io::Error::from_raw_os_error(libc::ENOENT),
-                ))
-            } else {
-                Ok(Value::Undef)
-            };
-        }
-    };
-    if status.success() {
-        return Ok(Value::Bool(true));
-    }
-    if pc.exception {
-        use std::os::unix::process::ExitStatusExt;
-        let line = args
-            .iter()
-            .filter_map(|a| with_host(|h| h.as_str(a)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        return Err(raise_exc(
-            "RuntimeError",
-            &format!(
-                "Command failed with{}: {line}",
-                wait_status_message(status.into_raw())
-            ),
-        ));
-    }
-    Ok(Value::Bool(false))
 }
 
 /// `Kernel#sleep`: suspend the thread for the interval, answering the whole
@@ -28139,48 +27347,10 @@ fn kernel_sleep(args: &[Value]) -> Result<Value, String> {
             ),
         ));
     }
-    let secs = match args.first() {
-        None | Some(Value::Undef) => loop {
-            std::thread::park();
-        },
-        Some(Value::Int(n)) => *n as f64,
-        Some(Value::Float(f)) => *f,
-        Some(v) => match with_host(|h| {
-            h.as_rational(v)
-                .map(|r| rational_to_f64(&r))
-                .or_else(|| h.as_bigint(v).map(|b| bigint_to_f64(&b)))
-        }) {
-            Some(f) => f,
-            None => {
-                return Err(raise_exc(
-                    "TypeError",
-                    &format!(
-                        "can't convert {} into time interval",
-                        with_host(|h| h.class_of(v))
-                    ),
-                ))
-            }
-        },
-    };
-    if secs.is_nan() {
-        return Err(raise_exc("RangeError", "NaN out of Time range"));
+    match args.first() {
+        None | Some(Value::Undef) => crate::thread::sleep(None),
+        Some(v) => crate::thread::sleep(Some(crate::thread::duration_arg(v)?)),
     }
-    if secs < 0.0 {
-        return Err(raise_exc(
-            "ArgumentError",
-            "time interval must not be negative",
-        ));
-    }
-    let wall_secs = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64)
-    };
-    let beg = wall_secs();
-    std::thread::sleep(std::time::Duration::from_secs_f64(
-        secs.min(u32::MAX as f64),
-    ));
-    Ok(Value::Int(wall_secs() - beg))
 }
 
 fn kernel(name: &str, args: &[Value], block: Option<Value>) -> Result<Value, String> {
@@ -28321,10 +27491,10 @@ fn kernel_convert(name: &str, args: &[Value], block: Option<Value>) -> Result<Va
         }),
         "puts" => {
             if args.is_empty() {
-                crate::host::write_stdout("\n");
+                crate::host::write_stdout("\n")?;
             }
             for a in args {
-                puts_one(a);
+                puts_one(a)?;
             }
             Ok(Value::Undef)
         }
@@ -28343,20 +27513,20 @@ fn kernel_convert(name: &str, args: &[Value], block: Option<Value>) -> Result<Va
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {
                     if let Some(s) = &sep {
-                        crate::host::write_stdout(s);
+                        crate::host::write_stdout(s)?;
                     }
                 }
-                crate::host::write_stdout_bytes(&out_bytes(a));
+                crate::host::write_stdout_bytes(&out_bytes(a))?;
             }
             if let Some(t) = &term {
-                crate::host::write_stdout(t);
+                crate::host::write_stdout(t)?;
             }
             Ok(Value::Undef)
         }
         "p" => {
             for a in args {
                 let s = inspect_of(a)?;
-                crate::host::write_stdout(&format!("{s}\n"));
+                crate::host::write_stdout(&format!("{s}\n"))?;
             }
             Ok(match args.len() {
                 0 => Value::Undef,
@@ -28370,7 +27540,7 @@ fn kernel_convert(name: &str, args: &[Value], block: Option<Value>) -> Result<Va
             with_host(|h| h.require_builtin_lib("pp"));
             for a in args {
                 let s = crate::pp::pretty_inspect(a, crate::pp::stdout_width())?;
-                crate::host::write_stdout(&s);
+                crate::host::write_stdout(&s)?;
             }
             Ok(match args.len() {
                 0 => Value::Undef,
@@ -28380,7 +27550,20 @@ fn kernel_convert(name: &str, args: &[Value], block: Option<Value>) -> Result<Va
         }
         // `Kernel#open(path, mode="r")` delegates to `File.open` for a plain
         // path (no pipe/`|command` support).
-        "open" => file_open(args, block),
+        "open" => {
+            let first = args.first().unwrap_or(&Value::Undef);
+            if defines_own(first, "to_open") {
+                return dispatch(first, "to_open", &args[1..], block);
+            }
+            dispatch_classref("File", "open", args, block)
+        }
+        "spawn" => crate::process::spawn(args),
+        "exec" => crate::process::exec(args),
+        "fork" => crate::process::fork(block),
+        "trap" => crate::process::trap(args, block),
+        "test" => crate::file::test(args),
+        "select" => crate::thread::select(args),
+        "readline" | "readlines" => kernel_read(name, args),
         "require" => do_require(args, ReqMode::Require),
         "require_relative" => do_require(args, ReqMode::Relative),
         "load" => do_require(args, ReqMode::Load),
@@ -28406,148 +27589,11 @@ fn kernel_convert(name: &str, args: &[Value], block: Option<Value>) -> Result<Va
                 .map_err(|e| raise_exc("ArgumentError", &e))?;
             Ok(with_host(|h| h.new_symbol(&handler)))
         }
-        "raise" | "fail" => {
-            // Forms: `raise` / `raise "msg"` / `raise SomeError` /
-            // `raise SomeError, "msg"` / `raise instance`. When the named class
-            // defines its own `initialize`, build the exception through `new` so
-            // a user `initialize` (and its `super("msg")`) runs — otherwise fall
-            // back to the default `new_exception(class, message)`.
-            let build = |cls: &str, ctor_args: &[Value]| -> Result<Value, String> {
-                if with_host(|h| h.find_method(cls, "initialize")).is_some()
-                    || errno_of_class(cls).is_some()
-                    || cls == "SystemExit"
-                {
-                    dispatch_classref(cls, "new", ctor_args, None)
-                } else {
-                    let message = match ctor_args.first() {
-                        Some(a) if !matches!(a, Value::Undef) => with_host(|h| h.to_s(a)),
-                        _ => cls.to_string(),
-                    };
-                    Ok(with_host(|h| h.new_exception(cls, &message)))
-                }
-            };
-            // A trailing `cause:` keyword is the exception's explicit cause.
-            let (args, explicit_cause) = match args.split_last() {
-                Some((last, rest)) if with_host(|h| h.is_kwargs(last)) => {
-                    let cause = with_host(|h| h.as_hash(last))
-                        .and_then(|m| m.get(&RKey::Sym("cause".into())).cloned());
-                    match cause {
-                        Some(c) => (rest, Some(c)),
-                        None => (args, None),
-                    }
-                }
-                _ => (args, None),
-            };
-            let not_an_exception = || raise_exc("TypeError", "exception class/object expected");
-            let exc = match args {
-                // Bare `raise` re-raises the exception currently being handled
-                // (`$!`), set for the duration of a `rescue` clause; only when
-                // none is active does it raise a fresh `RuntimeError`. sinatra's
-                // `process_route` rescues, records params, then bare `raise`.
-                [] => match with_host(|h| h.get_global("!")) {
-                    Value::Undef => with_host(|h| h.new_exception("RuntimeError", "")),
-                    e => e,
-                },
-                [a] if with_host(|h| h.as_str(a)).is_some() => {
-                    let m = with_host(|h| h.to_s(a));
-                    with_host(|h| h.new_exception("RuntimeError", &m))
-                }
-                [first, rest @ ..] => {
-                    if rest.len() > 2 {
-                        return Err(raise_exc(
-                            "ArgumentError",
-                            &format!(
-                                "wrong number of arguments (given {}, expected 0..3)",
-                                args.len()
-                            ),
-                        ));
-                    }
-                    let message = rest.first().cloned();
-                    if let Some(clsname) = with_host(|h| h.classref_name(first)) {
-                        // A class must be an Exception; MRI sends it `exception`.
-                        if !with_host(|h| h.is_exception_class(&clsname)) {
-                            return Err(not_an_exception());
-                        }
-                        let ctor: Vec<Value> = message.into_iter().collect();
-                        build(&clsname, &ctor)?
-                    } else if with_host(|h| h.object_class(first))
-                        .is_some_and(|c| with_host(|h| h.is_exception_class(&c)))
-                    {
-                        match message {
-                            // Re-raising an existing exception instance.
-                            None => first.clone(),
-                            // `raise exc, "msg"` is `exc.exception("msg")`: the
-                            // user's own `exception`, else a copy with the
-                            // message replaced.
-                            Some(m) => {
-                                let own = with_host(|h| {
-                                    h.object_class(first)
-                                        .and_then(|c| h.find_method_owner(&c, "exception"))
-                                });
-                                if own.is_some() {
-                                    dispatch(first, "exception", &[m], None)?
-                                } else {
-                                    let copy = with_host(|h| h.dup_value(first));
-                                    with_host(|h| {
-                                        let sv = if matches!(m, Value::Undef) {
-                                            Value::Undef
-                                        } else {
-                                            let s = h.to_s(&m);
-                                            h.new_string(s)
-                                        };
-                                        h.set_ivar_of(&copy, "message", sv);
-                                    });
-                                    copy
-                                }
-                            }
-                        }
-                    } else {
-                        // Any other object must answer `exception` itself.
-                        let ctor: Vec<Value> = message.into_iter().collect();
-                        match probe_dispatch(first, "exception", &ctor) {
-                            Some(e)
-                                if with_host(|h| {
-                                    h.object_class(&e).is_some_and(|c| h.is_exception_class(&c))
-                                }) =>
-                            {
-                                e
-                            }
-                            Some(_) => {
-                                return Err(raise_exc("TypeError", "exception object expected"))
-                            }
-                            None => return Err(not_an_exception()),
-                        }
-                    }
-                }
-            };
-            if let Some(c) = explicit_cause {
-                with_host(|h| h.set_ivar_of(&exc, "cause", c));
-            }
-            // MRI records the exception being handled at raise time as the new
-            // exception's `cause`, so `rescue => e; raise Wrapper` keeps the
-            // original reachable. A re-raise of `$!` itself is not its own
-            // cause, and an already-set cause is never overwritten.
-            let handling = with_host(|h| h.get_global("!"));
-            let is_self = matches!((&handling, &exc), (Value::Obj(a), Value::Obj(b)) if a == b);
-            if !matches!(handling, Value::Undef)
-                && !is_self
-                && matches!(with_host(|h| h.ivar_of(&exc, "cause")), Value::Undef)
-            {
-                with_host(|h| h.set_ivar_of(&exc, "cause", handling));
-            }
-            // The propagated Err string is the exception's message (its `message`
-            // ivar if set, else its class name) — used only if unrescued.
-            let message = with_host(|h| match h.ivar_of(&exc, "message") {
-                Value::Undef => h.class_of(&exc).to_string(),
-                m => h.to_s(&m),
-            });
-            with_host(|h| h.set_pending_exc(exc));
-            Err(message)
-        }
+        "raise" | "fail" => Err(raise_object(&make_exception(args)?)),
         "rand" => kernel_rand(args),
         "sleep" => kernel_sleep(args),
-        "`" => kernel_backtick(args),
-        "system" => kernel_system(args),
+        "`" => crate::process::backtick(args),
+        "system" => crate::process::system(args),
         "srand" => random_srand(args),
         "Integer" => {
             // `Integer(str, base=0)` / `Integer(numeric)`. A base is only valid
@@ -28804,22 +27850,17 @@ fn kernel_convert(name: &str, args: &[Value], block: Option<Value>) -> Result<Va
             // `printf(fmt, *args)` writes the formatted string to stdout and
             // returns nil. A lone trailing Hash supplies `%<name>s` references.
             let out = io_printf_text(args)?;
-            crate::host::write_stdout(&out);
+            crate::host::write_stdout(&out)?;
             Ok(Value::Undef)
         }
         // A bare `printf` prints nothing and answers nil.
         "printf" => Ok(Value::Undef),
         // `putc(obj)` is `$stdout.putc(obj)`.
         "putc" if args.len() == 1 => {
-            crate::host::write_stdout(&putc_text(&args[0])?);
+            crate::host::write_stdout(&putc_text(&args[0])?)?;
             Ok(args[0].clone())
         }
-        "gets" => {
-            // MRI's `Kernel#gets` sets `$_` to the line just read (`nil` at EOF).
-            let line = read_line();
-            with_host(|h| h.set_global("_", line.clone()));
-            Ok(line)
-        }
+        "gets" => kernel_read(name, args),
         // `at_exit { … }` registers the block to run as the program ends (see
         // `host::run_at_exit_handlers`) and answers it as a Proc.
         "at_exit" => {
@@ -28958,27 +27999,6 @@ fn kernel_convert(name: &str, args: &[Value], block: Option<Value>) -> Result<Va
                 &[("status", Value::Int(1))],
             ))
         }
-        // Bare `synchronize { … }` / `mon_synchronize { … }` — the MonitorMixin
-        // surface called on an implicit self that includes it (concurrent-ruby's
-        // synchronized objects wrap their operations this way). The boot runs
-        // single-threaded under one GVL, so the lock is uncontended: just run the
-        // block. The lock/enter/exit forms without a block are no-ops.
-        "synchronize" | "mon_synchronize" => match block {
-            Some(b) => call_proc(&b, &[]),
-            None => Ok(Value::Undef),
-        },
-        "mon_enter" | "mon_exit" | "mon_initialize" | "mon_try_enter" => Ok(Value::Undef),
-        // `MonitorMixin#new_cond` on an implicit self that includes it (Rails'
-        // ActionDispatch::Response does `@cv = new_cond` and later `@cv.broadcast`).
-        // Return a real ConditionVariable so the wait/broadcast surface resolves.
-        "new_cond" => {
-            let cvid = crate::host::new_condvar();
-            Ok(with_host(|h| {
-                let o = h.new_object("ConditionVariable");
-                h.set_ivar_of(&o, "__cvid", Value::Int(cvid as i64));
-                o
-            }))
-        }
         // MRI names the receiver even for a call written without one: a
         // top-level `no_such(1)` reports `for main`. The bare sentence this used
         // to end with is one no MRI prints.
@@ -28992,15 +28012,158 @@ fn kernel_convert(name: &str, args: &[Value], block: Option<Value>) -> Result<Va
     }
 }
 
-fn puts_one(v: &Value) {
+/// The exception `raise(*args)` raises, its `cause` set.
+pub(crate) fn make_exception(args: &[Value]) -> Result<Value, String> {
+    // Forms: `raise` / `raise "msg"` / `raise SomeError` /
+    // `raise SomeError, "msg"` / `raise instance`. When the named class
+    // defines its own `initialize`, build the exception through `new` so
+    // a user `initialize` (and its `super("msg")`) runs — otherwise fall
+    // back to the default `new_exception(class, message)`.
+    let build = |cls: &str, ctor_args: &[Value]| -> Result<Value, String> {
+        if with_host(|h| h.find_method(cls, "initialize")).is_some()
+            || errno_of_class(cls).is_some()
+            || cls == "SystemExit"
+        {
+            dispatch_classref(cls, "new", ctor_args, None)
+        } else {
+            let message = match ctor_args.first() {
+                Some(a) if !matches!(a, Value::Undef) => with_host(|h| h.to_s(a)),
+                _ => cls.to_string(),
+            };
+            Ok(with_host(|h| h.new_exception(cls, &message)))
+        }
+    };
+    // A trailing `cause:` keyword is the exception's explicit cause.
+    let (args, explicit_cause) = match args.split_last() {
+        Some((last, rest)) if with_host(|h| h.is_kwargs(last)) => {
+            let cause = with_host(|h| h.as_hash(last))
+                .and_then(|m| m.get(&RKey::Sym("cause".into())).cloned());
+            match cause {
+                Some(c) => (rest, Some(c)),
+                None => (args, None),
+            }
+        }
+        _ => (args, None),
+    };
+    let not_an_exception = || raise_exc("TypeError", "exception class/object expected");
+    let exc = match args {
+        // Bare `raise` re-raises the exception currently being handled
+        // (`$!`), set for the duration of a `rescue` clause; only when
+        // none is active does it raise a fresh `RuntimeError`. sinatra's
+        // `process_route` rescues, records params, then bare `raise`.
+        [] => match with_host(|h| h.get_global("!")) {
+            Value::Undef => with_host(|h| h.new_exception("RuntimeError", "")),
+            e => e,
+        },
+        [a] if with_host(|h| h.as_str(a)).is_some() => {
+            let m = with_host(|h| h.to_s(a));
+            with_host(|h| h.new_exception("RuntimeError", &m))
+        }
+        [first, rest @ ..] => {
+            if rest.len() > 2 {
+                return Err(raise_exc(
+                    "ArgumentError",
+                    &format!(
+                        "wrong number of arguments (given {}, expected 0..3)",
+                        args.len()
+                    ),
+                ));
+            }
+            let message = rest.first().cloned();
+            if let Some(clsname) = with_host(|h| h.classref_name(first)) {
+                // A class must be an Exception; MRI sends it `exception`.
+                if !with_host(|h| h.is_exception_class(&clsname)) {
+                    return Err(not_an_exception());
+                }
+                let ctor: Vec<Value> = message.into_iter().collect();
+                build(&clsname, &ctor)?
+            } else if with_host(|h| h.object_class(first))
+                .is_some_and(|c| with_host(|h| h.is_exception_class(&c)))
+            {
+                match message {
+                    // Re-raising an existing exception instance.
+                    None => first.clone(),
+                    // `raise exc, "msg"` is `exc.exception("msg")`: the
+                    // user's own `exception`, else a copy with the
+                    // message replaced.
+                    Some(m) => {
+                        let own = with_host(|h| {
+                            h.object_class(first)
+                                .and_then(|c| h.find_method_owner(&c, "exception"))
+                        });
+                        if own.is_some() {
+                            dispatch(first, "exception", &[m], None)?
+                        } else {
+                            let copy = with_host(|h| h.dup_value(first));
+                            with_host(|h| {
+                                let sv = if matches!(m, Value::Undef) {
+                                    Value::Undef
+                                } else {
+                                    let s = h.to_s(&m);
+                                    h.new_string(s)
+                                };
+                                h.set_ivar_of(&copy, "message", sv);
+                            });
+                            copy
+                        }
+                    }
+                }
+            } else {
+                // Any other object must answer `exception` itself.
+                let ctor: Vec<Value> = message.into_iter().collect();
+                match probe_dispatch(first, "exception", &ctor) {
+                    Some(e)
+                        if with_host(|h| {
+                            h.object_class(&e).is_some_and(|c| h.is_exception_class(&c))
+                        }) =>
+                    {
+                        e
+                    }
+                    Some(_) => return Err(raise_exc("TypeError", "exception object expected")),
+                    None => return Err(not_an_exception()),
+                }
+            }
+        }
+    };
+    if let Some(c) = explicit_cause {
+        with_host(|h| h.set_ivar_of(&exc, "cause", c));
+    }
+    // MRI records the exception being handled at raise time as the new
+    // exception's `cause`, so `rescue => e; raise Wrapper` keeps the
+    // original reachable. A re-raise of `$!` itself is not its own
+    // cause, and an already-set cause is never overwritten.
+    let handling = with_host(|h| h.get_global("!"));
+    let is_self = matches!((&handling, &exc), (Value::Obj(a), Value::Obj(b)) if a == b);
+    if !matches!(handling, Value::Undef)
+        && !is_self
+        && matches!(with_host(|h| h.ivar_of(&exc, "cause")), Value::Undef)
+    {
+        with_host(|h| h.set_ivar_of(&exc, "cause", handling));
+    }
+    Ok(exc)
+}
+
+/// Raise the exception object `exc`: the error to propagate.
+pub(crate) fn raise_object(exc: &Value) -> String {
+    // The propagated Err string is the exception's message (its `message`
+    // ivar if set, else its class name) — used only if unrescued.
+    let message = with_host(|h| match h.ivar_of(exc, "message") {
+        Value::Undef => h.class_of(exc).to_string(),
+        m => h.to_s(&m),
+    });
+    with_host(|h| h.set_pending_exc(exc.clone()));
+    message
+}
+
+fn puts_one(v: &Value) -> Result<(), String> {
     let mut out = Vec::new();
     puts_bytes(v, &mut out, &mut Vec::new());
-    crate::host::write_stdout_bytes(&out);
+    crate::host::write_stdout_bytes(&out)
 }
 
 /// The bytes a value writes to an output stream: a String's own bytes (a byte
 /// String's are not its storage's UTF-8), anything else its `to_s` text.
-fn out_bytes(v: &Value) -> Vec<u8> {
+pub(crate) fn out_bytes(v: &Value) -> Vec<u8> {
     match with_host(|h| h.as_str(v).is_some().then(|| h.string_bytes(v))) {
         Some(b) => b,
         None => display(v).into_bytes(),
@@ -29019,7 +28182,7 @@ fn puts_text(v: &Value, out: &mut String, seen: &mut Vec<u32>) {
 }
 
 /// [`puts_text`] as the BYTES it writes, which a byte String needs.
-fn puts_bytes(v: &Value, out: &mut Vec<u8>, seen: &mut Vec<u32>) {
+pub(crate) fn puts_bytes(v: &Value, out: &mut Vec<u8>, seen: &mut Vec<u32>) {
     if let Some(arr) = with_host(|h| h.as_array(v)) {
         if let Value::Obj(id) = v {
             if seen.contains(id) {
@@ -29371,100 +28534,6 @@ fn sample_values(arr: &[Value], n: Option<i64>, g: Gen) -> Result<Value, String>
     }
 }
 
-/// `Mutex`/`Monitor` instance methods. The lock state is a `__locked` flag on the
-/// object. Under the GVL a critical section with no blocking call runs without
-/// interruption, so `synchronize` simply runs the block with the flag set and
-/// clears it afterward (even if the block raises). Returns `Ok(None)` for a name
-/// it does not handle.
-fn mutex_method(recv: &Value, name: &str, block: Option<Value>) -> Result<Option<Value>, String> {
-    let locked = || with_host(|h| matches!(h.ivar_of(recv, "__locked"), Value::Bool(true)));
-    let set = |v: bool| with_host(|h| h.set_ivar_of(recv, "__locked", Value::Bool(v)));
-    match name {
-        "lock" => {
-            set(true);
-            Ok(Some(recv.clone()))
-        }
-        // `Monitor#new_cond` / `MonitorMixin#new_cond` — a condition variable bound
-        // to this monitor (concurrent-ruby's ConditionSignalling uses it).
-        "new_cond" => {
-            let cvid = crate::host::new_condvar();
-            Ok(Some(with_host(|h| {
-                let o = h.new_object("ConditionVariable");
-                h.set_ivar_of(&o, "__cvid", Value::Int(cvid as i64));
-                o
-            })))
-        }
-        "unlock" => {
-            set(false);
-            Ok(Some(recv.clone()))
-        }
-        "locked?" => Ok(Some(Value::Bool(locked()))),
-        "owned?" => Ok(Some(Value::Bool(locked()))),
-        "try_lock" => {
-            if locked() {
-                Ok(Some(Value::Bool(false)))
-            } else {
-                set(true);
-                Ok(Some(Value::Bool(true)))
-            }
-        }
-        "synchronize" | "mon_synchronize" | "enter" | "mon_enter" => {
-            let b = match block {
-                Some(b) => b,
-                // `lock`-style entry with no block (Monitor#mon_enter).
-                None => {
-                    set(true);
-                    return Ok(Some(recv.clone()));
-                }
-            };
-            set(true);
-            let r = call_proc(&b, &[]);
-            set(false);
-            r.map(Some)
-        }
-        "exit" | "mon_exit" => {
-            set(false);
-            Ok(Some(recv.clone()))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// `Queue`/`SizedQueue` instance methods, keyed by the `__qid` ivar. `pop`/`push`
-/// block on the queue's own condvar (with the GVL released) — see `queue_pop`.
-fn queue_method(recv: &Value, name: &str, args: &[Value]) -> Result<Option<Value>, String> {
-    let qid = match with_host(|h| h.ivar_of(recv, "__qid")) {
-        Value::Int(n) => n as u32,
-        _ => return Ok(None),
-    };
-    // `pop(true)`/`push(v, true)` request non-blocking (raise if would block).
-    let non_block = |a: Option<&Value>| a.is_some_and(|v| with_host(|h| h.truthy(v)));
-    match name {
-        "push" | "enq" | "<<" | "append" => {
-            let v = args.first().cloned().unwrap_or(Value::Undef);
-            crate::host::queue_push(qid, v, non_block(args.get(1)))?;
-            Ok(Some(recv.clone()))
-        }
-        "pop" | "deq" | "shift" => Ok(Some(crate::host::queue_pop(qid, non_block(args.first()))?)),
-        "size" | "length" => Ok(Some(Value::Int(crate::host::queue_len(qid) as i64))),
-        "empty?" => Ok(Some(Value::Bool(crate::host::queue_len(qid) == 0))),
-        "num_waiting" => Ok(Some(Value::Int(0))),
-        "clear" => {
-            crate::host::queue_clear(qid);
-            Ok(Some(recv.clone()))
-        }
-        "close" => {
-            crate::host::queue_close(qid);
-            Ok(Some(recv.clone()))
-        }
-        "closed?" => Ok(Some(Value::Bool(crate::host::queue_closed(qid)))),
-        _ => Ok(None),
-    }
-}
-
-/// `ConditionVariable` instance methods, keyed by the `__cvid` ivar. `wait`
-/// unlocks the given `Mutex`, releases the GVL, parks until `signal`/`broadcast`,
-/// then relocks the mutex (MRI semantics).
 /// Instance methods on a streaming `Digest::SHA256`/`SHA1`/`MD5` object created by
 /// `Digest::<Algo>.new`: `<<`/`update` append to an internal buffer (returning
 /// self, so `d << a << b` chains), and `hexdigest`/`digest`/`to_s`/`base64digest`
@@ -29505,54 +28574,6 @@ fn digest_instance_method(
             B64_STD,
             true,
         )))),
-        _ => Ok(None),
-    }
-}
-
-fn condvar_method(recv: &Value, name: &str, args: &[Value]) -> Result<Option<Value>, String> {
-    let cvid = match with_host(|h| h.ivar_of(recv, "__cvid")) {
-        Value::Int(n) => n as u32,
-        _ => return Ok(None),
-    };
-    match name {
-        "wait" => {
-            // Unlock the caller's mutex (arg 0) for the duration of the wait.
-            let mutex = args.first().cloned();
-            if let Some(m) = &mutex {
-                with_host(|h| h.set_ivar_of(m, "__locked", Value::Bool(false)));
-            }
-            crate::host::condvar_wait(cvid);
-            if let Some(m) = &mutex {
-                with_host(|h| h.set_ivar_of(m, "__locked", Value::Bool(true)));
-            }
-            Ok(Some(recv.clone()))
-        }
-        "signal" => {
-            crate::host::condvar_notify(cvid, false);
-            Ok(Some(recv.clone()))
-        }
-        "broadcast" => {
-            crate::host::condvar_notify(cvid, true);
-            Ok(Some(recv.clone()))
-        }
-        // `MonitorMixin::ConditionVariable#wait_until { cond }` — block until the
-        // predicate holds. Under the single-thread boot GVL the state that the
-        // predicate observes is already settled by the time it is checked (the
-        // committer ran synchronously), so evaluate it once and only wait if it is
-        // still false, re-checking after each wake — avoiding a deadlock while
-        // staying faithful when the predicate is already true.
-        "wait_until" => {
-            if let Some(b) = current_block() {
-                for _ in 0..1_000_000 {
-                    let r = call_proc(&b, &[])?;
-                    if with_host(|h| h.truthy(&r)) {
-                        break;
-                    }
-                    crate::host::condvar_wait(cvid);
-                }
-            }
-            Ok(Some(recv.clone()))
-        }
         _ => Ok(None),
     }
 }
@@ -30281,13 +29302,63 @@ fn openstruct_method(
     }
 }
 
-fn read_line() -> Value {
-    let mut s = String::new();
-    match with_host(|h| h.stdin.read_line(&mut s)) {
-        Ok(0) => Value::Undef,
-        Ok(_) => new_str(s),
-        Err(_) => Value::Undef,
+/// `Kernel#gets`, `readline` and `readlines`: from the files named in `ARGV`,
+/// each taken off it in turn, or from `$stdin` when there are none.
+fn kernel_read(name: &str, args: &[Value]) -> Result<Value, String> {
+    let method = if name == "readline" { "gets" } else { name };
+    let mut all = Vec::new();
+    let line = loop {
+        let source = match with_host(|h| h.get_global("__argf")) {
+            Value::Undef => {
+                let argv = with_host(|h| h.get_const("ARGV"));
+                let next = match with_host(|h| h.as_array(&argv)) {
+                    Some(files) if !files.is_empty() => dispatch(&argv, "shift", &[], None)?,
+                    _ => Value::Undef,
+                };
+                match next {
+                    Value::Undef => None,
+                    path => {
+                        let f = dispatch_classref("File", "open", &[path], None)?;
+                        with_host(|h| h.set_global("__argf", f.clone()));
+                        Some(f)
+                    }
+                }
+            }
+            f => Some(f),
+        };
+        let Some(file) = source else {
+            // The files are used up: only a program given none reads `$stdin`.
+            if with_host(|h| h.truthy(&h.get_global("__argf_done"))) {
+                break Value::Undef;
+            }
+            let stdin = with_host(|h| h.get_global("stdin"));
+            let r = dispatch(&stdin, method, args, None)?;
+            if name != "readlines" {
+                break r;
+            }
+            all.extend(with_host(|h| h.as_array(&r)).unwrap_or_default());
+            break Value::Undef;
+        };
+        let r = dispatch(&file, method, args, None)?;
+        if name == "readlines" {
+            all.extend(with_host(|h| h.as_array(&r)).unwrap_or_default());
+        } else if !matches!(r, Value::Undef) {
+            break r;
+        }
+        crate::io::close(&file)?;
+        with_host(|h| {
+            h.set_global("__argf", Value::Undef);
+            h.set_global("__argf_done", Value::Bool(true));
+        });
+    };
+    if name == "readlines" {
+        return Ok(new_arr(all));
     }
+    with_host(|h| h.set_global("_", line.clone()));
+    if name == "readline" && matches!(line, Value::Undef) && !has_pending_signal() {
+        return Err(raise_exc("EOFError", "end of file reached"));
+    }
+    Ok(line)
 }
 
 /// One base-b digit (`d < base`), lower- or upper-case for a..f.
@@ -31871,7 +30942,7 @@ fn erb_method(recv: &Value, name: &str, args: &[Value]) -> Result<Option<Value>,
         // `run`/`run_with_hash` evaluate and print the result (MRI writes to $stdout).
         "run" => {
             let r = crate::host::eval_in_place(&src())?;
-            crate::host::write_stdout(&with_host(|h| h.to_s(&r)));
+            crate::host::write_stdout(&with_host(|h| h.to_s(&r)))?;
             Ok(Some(Value::Undef))
         }
         _ => Ok(None),
@@ -32373,6 +31444,7 @@ pub(crate) fn embedded_stdlib(name: &str) -> Option<&'static str> {
         "rubygems/version" => Some(include_str!("../stdlib/rubygems_version.rb")),
         "csv" => Some(include_str!("../stdlib/csv.rb")),
         "optparse" => Some(include_str!("../stdlib/optparse.rb")),
+        "open3" => Some(include_str!("../stdlib/ruby/open3.rb")),
         "yaml" | "psych" => Some(include_str!("../stdlib/yaml.rb")),
         "openssl" => Some(include_str!("../stdlib/openssl.rb")),
         "pathname" => Some(include_str!("../stdlib/pathname.rb")),
@@ -32421,7 +31493,6 @@ pub(crate) fn is_builtin_lib(name: &str) -> bool {
             | "cgi/util"
             | "timeout"
             | "erb"
-            | "open3"
             | "etc"
             | "socket"
             | "io/console"
@@ -34431,7 +33502,7 @@ fn sinpi(x: f64) -> f64 {
 /// Raise a `NoMethodError` with the ruby-4.0 message form for `recv`:
 /// `for nil` / `for true` / `for false`, `for class C` when the receiver is a
 /// class/module reference, or `for an instance of C` for every other value.
-fn no_method_error(recv: &Value, name: &str) -> String {
+pub(crate) fn no_method_error(recv: &Value, name: &str) -> String {
     // `NameError#receiver` answers the object the call was made on, and a
     // rescue handler that reports or retries on it needs the real value — it
     // was answering nil for every receiver, so `"a".zzz` rescued to a
@@ -35000,7 +34071,8 @@ pub(crate) fn uncaught_detailed_message(exc: &Value) -> Option<String> {
         .iter()
         .any(|m| defines_own(exc, m))
     {
-        return None;
+        let class = with_host(|h| h.class_of(exc).to_string());
+        return exc_detailed_message(exc, &class, false).ok();
     }
     let kw = with_host(|h| {
         let mut m = IndexMap::new();
@@ -35178,7 +34250,7 @@ pub(crate) fn rb_equal_d(a: &Value, b: &Value) -> Result<bool, String> {
 
 /// The text `printf(fmt, *args)` writes: `format(fmt, *args)`, a lone trailing
 /// Hash supplying `%<name>s` references.
-fn io_printf_text(args: &[Value]) -> Result<String, String> {
+pub(crate) fn io_printf_text(args: &[Value]) -> Result<String, String> {
     let fmt = arg_str(&args[0]);
     match args
         .get(1)
@@ -35192,7 +34264,7 @@ fn io_printf_text(args: &[Value]) -> Result<String, String> {
 
 /// What `putc(obj)` writes: the first character of a String, or the low byte
 /// of an Integer (anything else through `to_int`).
-fn putc_text(v: &Value) -> Result<String, String> {
+pub(crate) fn putc_text(v: &Value) -> Result<String, String> {
     if let Some(s) = with_host(|h| h.as_str(v)) {
         return Ok(s.chars().next().map(String::from).unwrap_or_default());
     }
@@ -35202,6 +34274,28 @@ fn putc_text(v: &Value) -> Result<String, String> {
     } else {
         String::from_utf8_lossy(&[byte]).into_owned()
     })
+}
+
+/// The value of the symbol key `name` in the Hash `opts`.
+pub(crate) fn sym_opt(opts: &Value, name: &str) -> Option<Value> {
+    with_host(|h| h.as_hash(opts)).and_then(|m| m.get(&RKey::Sym(name.into())).cloned())
+}
+
+/// The entries of a Hash with its keys as values.
+pub(crate) fn hash_pairs(hash: &Value) -> Vec<(Value, Value)> {
+    with_host(|h| {
+        let map = h.as_hash(hash).unwrap_or_default();
+        map.iter()
+            .map(|(k, v)| (h.key_value(k), v.clone()))
+            .collect()
+    })
+}
+
+/// Where a block was written, as `file:line`.
+pub(crate) fn block_origin(block: &Value) -> String {
+    with_host(|h| h.proc_source_location(block))
+        .map(|(file, line)| format!("{file}:{line}"))
+        .unwrap_or_default()
 }
 
 /// The value of keyword `name` in a trailing options Hash, if given.
@@ -35317,41 +34411,6 @@ fn chomp_opt(args: &[Value]) -> bool {
             with_host(|h| h.as_hash(a)).and_then(|m| m.get(&RKey::Sym("chomp".into())).cloned())
         })
         .is_some_and(|v| with_host(|h| h.truthy(&v)))
-}
-
-/// Strip the trailing separator from already-split line values when `chomp`.
-fn chomp_lines(lines: Vec<Value>, chomp: bool) -> Vec<Value> {
-    if !chomp {
-        return lines;
-    }
-    lines
-        .iter()
-        .map(|l| {
-            let s = with_host(|h| h.as_str(l).unwrap_or_default());
-            let t = s
-                .strip_suffix('\n')
-                .map(|t| t.strip_suffix('\r').unwrap_or(t))
-                .unwrap_or(&s);
-            new_str(t.to_string())
-        })
-        .collect()
-}
-
-/// Split file contents into Ruby line values (separator kept, as `String#lines`
-/// does), or with the trailing `\n`/`\r\n` removed when `chomp`.
-fn file_lines(s: &str, chomp: bool) -> Vec<Value> {
-    s.split_inclusive('\n')
-        .map(|l| {
-            let l = if chomp {
-                l.strip_suffix('\n')
-                    .map(|t| t.strip_suffix('\r').unwrap_or(t))
-                    .unwrap_or(l)
-            } else {
-                l
-            };
-            new_str(l.to_string())
-        })
-        .collect()
 }
 
 /// All `n`-element combinations of `arr` in MRI order (increasing indices).

@@ -20,8 +20,10 @@ pub mod date_core;
 pub mod embed;
 pub mod encoding_table;
 pub mod erb;
+pub mod file;
 pub mod host;
 pub mod intercepts;
+pub mod io;
 pub mod lexer;
 pub mod lsp;
 pub mod marshal;
@@ -29,11 +31,14 @@ pub mod oracle;
 pub mod parser;
 pub mod pp;
 pub mod private_builtins;
+pub mod process;
 pub mod random;
 pub mod repl;
 pub mod rstr;
 pub mod rtime;
 pub mod rust_ffi;
+pub mod socket;
+pub mod thread;
 pub mod tiers;
 pub mod unicode_tables;
 
@@ -318,7 +323,7 @@ pub(crate) fn eval_captured(
 /// fresh host before any user code. `ObjectSpace::WeakMap` is a weak-key hash in
 /// MRI; here it is an ordinary hash (no weak semantics), which is enough for the
 /// callers that use it as a registry/set (activesupport DescendantsTracker).
-const PRELUDE: &str = r#"
+const PRELUDE: &str = r##"
 # Real Ruby always has rubygems loaded, so Gem::Version is universally available
 # (rack-test, bundler, and countless gems assume it at load time without a
 # require). Preload the bundled definition here.
@@ -353,6 +358,18 @@ module Process
 
   # `$?` after `system` / backticks. Built natively (`set_last_status`) with the
   # raw wait status in `@__status`; the readers decode it as process.c does.
+  Tms = Struct.new(:utime, :stime, :cutime, :cstime)
+  WNOHANG = 1
+  WUNTRACED = 2
+  PRIO_PROCESS = 0
+  PRIO_PGRP = 1
+  PRIO_USER = 2
+  def self.times; Tms.new(*__times); end
+  def self.detach(pid)
+    th = Thread.new { Process.wait(pid); $? }
+    th.define_singleton_method(:pid) { pid }
+    th
+  end
   class Status
     def pid; @__pid; end
     def to_i; @__status; end
@@ -392,6 +409,44 @@ class IO
   SEEK_SET = 0
   SEEK_CUR = 1
   SEEK_END = 2
+  module WaitReadable; end
+  module WaitWritable; end
+  class EAGAINWaitReadable < Errno::EAGAIN; include WaitReadable; end
+  class EAGAINWaitWritable < Errno::EAGAIN; include WaitWritable; end
+end
+
+module MonitorMixin
+  def self.extend_object(obj); super; obj.__send__(:mon_initialize); end
+  def mon_try_enter; @__monitor.try_enter; end
+  alias try_mon_enter mon_try_enter
+  def mon_enter; @__monitor.enter; end
+  def mon_exit; @__monitor.exit; end
+  def mon_locked?; @__monitor.mon_locked?; end
+  def mon_owned?; @__monitor.mon_owned?; end
+  def mon_synchronize(&b); (@__monitor ||= Monitor.new).synchronize(&b); end
+  alias synchronize mon_synchronize
+  def new_cond; (@__monitor ||= Monitor.new).new_cond; end
+  def initialize(...); super; mon_initialize; end
+  def mon_initialize; @__monitor = Monitor.new; end
+end
+
+class Dir
+  include Enumerable
+  def path; @__path; end
+  def to_path; @__path; end
+  def __entries; raise IOError, "uninitialized Dir" unless @__path; raise IOError, "closed directory" if @__closed; @__entries; end
+  def read; e = __entries[@__pos]; @__pos += 1 if e; e; end
+  def each; return to_enum unless block_given?; rewind; while (e = read); yield e; end; self; end
+  def children; __entries - [".", ".."]; end
+  def each_child(&b); return to_enum(:each_child) unless b; children.each(&b); self; end
+  def tell; __entries; @__pos; end
+  alias pos tell
+  def seek(n); __entries; @__pos = n; self; end
+  def pos=(n); seek(n); n; end
+  def rewind; seek(0); end
+  def chdir(&b); Dir.chdir(@__path, &b); end
+  def close; @__closed = true; nil; end
+  def inspect; "#<Dir:" + @__path + ">"; end
 end
 
 class File
@@ -422,6 +477,70 @@ class File
   FNM_EXTGLOB = 16
   FNM_SYSCASE = 0
   FNM_SHORTNAME = 0
+
+  # What `File.stat`, `lstat` and `IO#stat` answer, over the fields
+  # `file::stat_object` fills in.
+  class Stat
+    include Comparable
+    def self.new(path); File.stat(path); end
+    def dev; @__dev; end
+    def dev_major; (@__dev >> 24) & 0xff; end
+    def dev_minor; @__dev & 0xffffff; end
+    def ino; @__ino; end
+    def mode; @__mode; end
+    def nlink; @__nlink; end
+    def uid; @__uid; end
+    def gid; @__gid; end
+    def rdev; @__rdev; end
+    def size; @__size; end
+    def blksize; @__blksize; end
+    def blocks; @__blocks; end
+    def atime; @__atime; end
+    def mtime; @__mtime; end
+    def ctime; @__ctime; end
+    def birthtime; @__birthtime; end
+    def <=>(other); File::Stat === other ? mtime <=> other.mtime : nil; end
+    def ftype
+      { 0o100000 => "file", 0o040000 => "directory", 0o120000 => "link", 0o020000 => "characterSpecial",
+        0o060000 => "blockSpecial", 0o010000 => "fifo", 0o140000 => "socket" }.fetch(@__mode & 0o170000, "unknown")
+    end
+    def file?; ftype == "file"; end
+    def directory?; ftype == "directory"; end
+    def symlink?; ftype == "link"; end
+    def pipe?; ftype == "fifo"; end
+    def socket?; ftype == "socket"; end
+    def blockdev?; ftype == "blockSpecial"; end
+    def chardev?; ftype == "characterSpecial"; end
+    def zero?; @__size == 0; end
+    def size?; @__size == 0 ? nil : @__size; end
+    def setuid?; @__mode & 0o4000 != 0; end
+    def setgid?; @__mode & 0o2000 != 0; end
+    def sticky?; @__mode & 0o1000 != 0; end
+    def owned?; @__uid == Process.euid; end
+    def grpowned?; @__gid == Process.egid; end
+    def __allows?(bit)
+      return true if Process.euid == 0 && (bit != 1 || @__mode & 0o111 != 0)
+      return @__mode & (bit << 6) != 0 if owned?
+      return @__mode & (bit << 3) != 0 if grpowned?
+      @__mode & bit != 0
+    end
+    def readable?; __allows?(4); end
+    def writable?; __allows?(2); end
+    def executable?; __allows?(1); end
+    alias readable_real? readable?
+    alias writable_real? writable?
+    alias executable_real? executable?
+    def world_readable?; @__mode & 0o004 != 0 ? @__mode & 0o777 : nil; end
+    def world_writable?; @__mode & 0o002 != 0 ? @__mode & 0o777 : nil; end
+    def inspect
+      hex = ->(n) { "0x" + n.to_s(16) }
+      fields = { dev: hex[@__dev], ino: @__ino, mode: "0" + @__mode.to_s(8), nlink: @__nlink, uid: @__uid, gid: @__gid,
+                 rdev: hex[@__rdev], size: @__size, blksize: @__blksize, blocks: @__blocks,
+                 atime: @__atime.inspect, mtime: @__mtime.inspect, ctime: @__ctime.inspect }
+      fields[:birthtime] = @__birthtime.inspect if @__birthtime
+      "#<File::Stat " + fields.map { |k, v| k.to_s + "=" + v.to_s }.join(", ") + ">"
+    end
+  end
 end
 
 class Regexp
@@ -449,11 +568,12 @@ class ObjectSpace::WeakMap
   def size; @__wm.size; end
   def length; @__wm.size; end
 end
-"#;
+"##;
 
 /// Compile and run [`PRELUDE`] on the current host. Silent and fast; runs once per
 /// fresh VM before requires and the program.
 fn run_prelude() -> Result<(), String> {
+    host::set_main_thread();
     run_compiled(compile(PRELUDE)?)?;
     builtins::install_native_constants();
     Ok(())

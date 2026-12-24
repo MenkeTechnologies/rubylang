@@ -161,3 +161,30 @@ fn tcp_server_addr_and_close() {
         Err(e) => panic!("eval error: {e}"),
     }
 }
+
+/// A socket is an `IO`: the shared readers, `IO.select` and the `Errno` classes
+/// of a failed connect and bind.
+#[test]
+fn a_socket_reads_like_any_stream_and_fails_with_errno() {
+    let src = r#"
+        require 'socket'
+        server = TCPServer.new('127.0.0.1', 0)
+        port = server.addr[1]
+        client = TCPSocket.new('127.0.0.1', port)
+        conn = server.accept
+        before = IO.select([client], nil, nil, 0)
+        conn << "a,b\nrest"
+        conn.close
+        ready = IO.select([client], nil, nil, 5)[0] == [client]
+        lines = [client.gets(","), client.gets(chomp: true), client.read, client.eof?]
+        used = begin; TCPServer.new('127.0.0.1', port); rescue => e; e.message.sub(port.to_s, "N"); end
+        server.close
+        gone = begin; TCPSocket.new('127.0.0.1', port); rescue => e; e.class; end
+        [before, ready, lines, used, gone]
+    "#;
+    assert_eq!(
+        ev(src).expect("eval error"),
+        "[nil, true, [\"a,\", \"b\", \"rest\", true], \
+         \"Address already in use - bind(2) for \\\"127.0.0.1\\\" port N\", Errno::ECONNREFUSED]"
+    );
+}

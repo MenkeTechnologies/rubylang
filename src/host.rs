@@ -1903,15 +1903,22 @@ pub struct RubyHost {
     /// plus the shared result/done cells the thread body publishes into. Shared
     /// (not thread-local) — a `Thread` object is visible from any thread.
     threads: Vec<ThreadCell>,
-    /// `Queue`/`SizedQueue` sync structures, indexed by the object's `__qid` ivar.
-    /// Each has its OWN mutex+condvar (independent of the GVL) so a blocking
-    /// `pop`/`push` can wait for a producer/consumer after releasing the GVL.
-    queues: Vec<Arc<QueueSync>>,
-    /// `ConditionVariable` sync structures, indexed by the object's `__cvid` ivar.
-    condvars: Vec<Arc<CondVarSync>>,
+    /// The control id of the program's main thread, and its Thread object.
+    main_thread: Option<(u64, Value)>,
+    /// Spawned threads that have not finished.
+    pub live_threads: usize,
+    /// Threads waiting for another thread with no time limit (see
+    /// [`crate::thread`]'s deadlock check).
+    pub parked_forever: usize,
+    /// `Queue`/`SizedQueue` contents, indexed by the object's `__qid` ivar.
+    pub queues: Vec<crate::thread::QueueData>,
+    /// `trap` handlers by signal number; 0 is `EXIT`.
+    pub traps: IndexMap<i32, Value>,
     /// Live `IO`/`File` objects, indexed by `RObj::IoHandle.id`. Slots 0/1/2 are
     /// pre-seeded with the standard streams (`STDOUT`/`STDERR`/`STDIN`).
-    io_handles: Vec<IoCell>,
+    pub io_handles: Vec<IoCell>,
+    /// Standard input read ahead of the program.
+    pub stdin_buf: crate::io::ReadBuf,
     /// Live `SQLite3::Database` handles, indexed by `RObj::Db.id`. `None` once
     /// closed. The `rusqlite::Connection` is not `Clone` (and holds a raw
     /// sqlite3 pointer), so — like `io_handles` — it lives here, never inline in
@@ -1985,114 +1992,68 @@ pub enum StdinSource {
     Fed(std::io::Cursor<Vec<u8>>),
 }
 
-impl std::io::Read for StdinSource {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            StdinSource::Process => std::io::stdin().read(buf),
-            StdinSource::Fed(c) => c.read(buf),
-        }
-    }
-}
-
 impl StdinSource {
-    /// One line including its `\n` (empty at EOF).
-    pub fn read_line(&mut self, line: &mut String) -> std::io::Result<usize> {
-        use std::io::BufRead;
-        match self {
-            StdinSource::Process => std::io::stdin().read_line(line),
-            StdinSource::Fed(c) => c.read_line(line),
-        }
+    pub fn is_fed(&self) -> bool {
+        matches!(self, StdinSource::Fed(_))
     }
 
-    /// Whether this is a terminal (`IO#tty?`); a fed buffer never is.
-    pub fn is_terminal(&self) -> bool {
-        use std::io::IsTerminal;
-        matches!(self, StdinSource::Process) && std::io::stdin().is_terminal()
+    /// The rest of a fed buffer (empty once it has been taken).
+    pub fn take_fed(&mut self) -> Vec<u8> {
+        let mut rest = Vec::new();
+        if let StdinSource::Fed(c) = self {
+            // Reading from memory cannot fail.
+            let _ = std::io::Read::read_to_end(c, &mut rest);
+        }
+        rest
     }
 }
 
 /// One live `IO`/`File` object, indexed by `RObj::IoHandle.id`. The three
 /// standard streams are represented structurally (they route to the process
-/// stdio); `File` holds the owned `std::fs::File` (`None` once closed) and the
-/// path used for `#inspect`. `std::fs::File` is not `Clone`, so — like the
-/// coroutines in `fibers` — it cannot live inside the `RObj` value enum and
-/// sits here instead.
+/// stdio); every other stream is a [`Stream`](crate::io::Stream) that owns its
+/// descriptor and buffers, so it sits here rather than in the `RObj` value enum.
 pub enum IoCell {
     Stdout,
     Stderr,
     Stdin,
-    File {
-        file: Option<std::fs::File>,
-        path: String,
-    },
-    /// A listening `TCPServer` (`std::net::TcpListener`). `None` once closed.
-    /// `local` is the bound address string (`127.0.0.1:8080`) for `#inspect`.
-    /// Neither `Clone`, so — like `File` — it lives in this side table, never
-    /// inline in the `RObj` value enum.
-    TcpListener {
-        listener: Option<std::net::TcpListener>,
-        local: String,
-    },
-    /// A connected `TCPSocket` (`std::net::TcpStream`), from `TCPServer#accept`
-    /// or `TCPSocket.new`. `None` once closed. `peer` is the remote address for
-    /// `#inspect`/`#peeraddr`. `rbuf` is a read-ahead buffer so `#gets`/`#read`
-    /// don't issue one syscall per byte (refilled 4 KiB at a time).
-    TcpStream {
-        stream: Option<std::net::TcpStream>,
-        peer: String,
-        rbuf: std::collections::VecDeque<u8>,
-    },
+    Stream(crate::io::Stream),
 }
 
 impl IoCell {
     /// The Ruby class name for this handle: `File` for a file handle, `IO` for a
     /// standard stream (matching MRI, where `File < IO` but the streams are `IO`),
-    /// `TCPServer`/`TCPSocket` for the socket handles.
     fn class_name(&self) -> &'static str {
         match self {
-            IoCell::File { .. } => "File",
-            IoCell::TcpListener { .. } => "TCPServer",
-            IoCell::TcpStream { .. } => "TCPSocket",
+            IoCell::Stream(s) => s.class,
             _ => "IO",
+        }
+    }
+
+    /// The descriptor behind this handle, or -1 once closed.
+    pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        match self {
+            IoCell::Stdin => 0,
+            IoCell::Stdout => 1,
+            IoCell::Stderr => 2,
+            IoCell::Stream(s) => s.fd,
         }
     }
 }
 
-/// A `Queue`'s blocking core: items plus close state behind the queue's own
-/// mutex, with a condvar to wake blocked `pop`/`push`. Independent of the GVL —
-/// a waiter releases the GVL (so producers can run) and parks here instead.
-struct QueueSync {
-    data: Mutex<QueueData>,
-    cv: std::sync::Condvar,
-}
-
-struct QueueData {
-    items: std::collections::VecDeque<Value>,
-    closed: bool,
-    /// `Some(n)` for a `SizedQueue` (a full `push` blocks); `None` for `Queue`.
-    cap: Option<usize>,
-}
-
-/// A `ConditionVariable`'s core: a monotonically increasing generation counter
-/// behind a mutex, plus a condvar. `signal`/`broadcast` bump the generation; a
-/// `wait` parks until the generation moves past the value it captured — so a
-/// signal delivered while the waiter holds the mutex is never lost.
-struct CondVarSync {
-    gen: Mutex<u64>,
-    cv: std::sync::Condvar,
-}
-
-/// One spawned `Thread`: the OS-thread `JoinHandle` (taken by `join`), plus the
-/// shared cells its body publishes into — `result` (the block's value or a raised
-/// error) and `done` (set true when the body finishes).
+/// One `Thread`: what its body published when it finished, and the control
+/// block other threads reach it through.
 struct ThreadCell {
-    handle: Option<std::thread::JoinHandle<()>>,
-    result: Arc<Mutex<Option<Result<Value, String>>>>,
-    /// The raised exception object (if the body raised), captured before the
-    /// thread's context is torn down so `join`/`value` can re-raise the real
-    /// object (with `#message` etc.), not just the message string.
-    exc: Arc<Mutex<Option<Value>>>,
-    done: Arc<std::sync::atomic::AtomicBool>,
+    /// The block's value or the error it raised, once done.
+    result: Option<Result<Value, String>>,
+    /// The raised exception object, so `join`/`value` re-raise the real one.
+    exc: Option<Value>,
+    done: bool,
+    /// Set once the thread is running.
+    control: Option<Arc<crate::thread::Control>>,
+    /// Where `Thread.new` was called (`file:line`), empty for the main thread.
+    origin: String,
+    /// The Thread object itself.
+    object: Value,
 }
 
 /// One suspended fiber. `coro` is `None` only while this fiber is actively
@@ -2182,7 +2143,10 @@ fn install_current_vm(vm: Vm) {
 /// Acquire the GVL: lock the current VM, publish the pointer, stash the guard.
 fn gvl_enter() {
     let vm = current_vm();
+    crate::thread::GVL_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut guard = vm.lock().unwrap_or_else(|p| p.into_inner());
+    crate::thread::GVL_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    crate::thread::GVL_TAKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let ptr: *mut RubyHost = &mut *guard;
     // SAFETY: the guard is stored in `GvlHold` next to a clone of `vm`, whose
     // `Arc` keeps this `Mutex` alive (at a fixed address) for the guard's whole
@@ -2218,6 +2182,9 @@ pub fn with_gvl<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The special variables each thread has its own of: `$!`, `$?` and `$_`.
+const THREAD_GLOBALS: [&str; 3] = ["!", "?", "_"];
+
 /// Temporarily release the GVL around a blocking operation (`Thread#join`,
 /// `Queue#pop` on empty, `sleep`), letting another thread run, then reacquire.
 /// A no-op when the GVL is not held (single-threaded tool/test contexts).
@@ -2225,9 +2192,21 @@ pub fn gvl_blocking<R>(blocking: impl FnOnce() -> R) -> R {
     if HOST_PTR.with(|p| p.get().is_null()) {
         return blocking();
     }
+    // The host's execution registers are this thread's: it takes them along, so
+    // whichever thread runs meanwhile neither sees nor disturbs them.
+    let (ctx, specials) = with_host(|h| {
+        let ctx = h.install_fiber_ctx(FiberContext::default());
+        (ctx, THREAD_GLOBALS.map(|g| h.get_global(g)))
+    });
     gvl_leave();
     let r = blocking();
     gvl_enter();
+    with_host(|h| {
+        h.install_fiber_ctx(ctx);
+        for (g, v) in THREAD_GLOBALS.iter().zip(specials) {
+            h.set_global(g, v);
+        }
+    });
     r
 }
 
@@ -2720,8 +2699,12 @@ impl RubyHost {
             around_stack: Vec::new(),
             bindings: Vec::new(),
             threads: Vec::new(),
+            main_thread: None,
+            live_threads: 0,
+            parked_forever: 0,
             queues: Vec::new(),
-            condvars: Vec::new(),
+            traps: IndexMap::new(),
+            stdin_buf: Default::default(),
             io_handles: vec![IoCell::Stdout, IoCell::Stderr, IoCell::Stdin],
             db_handles: Vec::new(),
             fiddle_libs: Vec::new(),
@@ -3713,6 +3696,13 @@ impl RubyHost {
             }),
         };
         self.new_generator(block)
+    }
+    /// The source and shape of a derived enumerator's block, if it is one.
+    pub fn derive_parts(&self, block: &Value) -> Option<(Value, Derive)> {
+        match self.obj(block) {
+            Some(RObj::DeriveProc { src, kind }) => Some(((**src).clone(), kind.clone())),
+            _ => None,
+        }
     }
     /// The same, for an endless Range: its element sequence is `lo, lo+1, …`.
     pub fn new_endless_range_enumerator(&mut self, lo: i64, kind: Derive) -> Value {
@@ -6178,6 +6168,10 @@ impl RubyHost {
         if name == "~" {
             return self.last_match.clone();
         }
+        // Asked each time: a forked child has its own.
+        if name == "$" {
+            return Value::Int(i64::from(std::process::id()));
+        }
         self.globals.get(name).cloned().unwrap_or(Value::Undef)
     }
     /// A match global read off `$~`: `Some` for `$~`, `$&`, `` $` ``, `$'`, `$+`
@@ -6284,22 +6278,22 @@ impl RubyHost {
     /// Write program output: into the capture buffer when capturing, else to the
     /// native stream `stderr` selects. `s` is written verbatim — `puts` has
     /// already decided about the trailing newline.
-    pub fn write_out(&mut self, s: &[u8], stderr: bool) {
+    pub fn write_out(&mut self, s: &[u8], stderr: bool) -> std::io::Result<()> {
         // The capture buffer is text; bytes that are not UTF-8 read into it
         // lossily, while the native streams get them as they are.
         if let Some(buf) = &mut self.capture {
             buf.push_str(&String::from_utf8_lossy(s));
-            return;
+            return Ok(());
         }
         use std::io::Write;
         if stderr {
             let mut o = std::io::stderr();
-            let _ = o.write_all(s);
-            let _ = o.flush();
+            o.write_all(s)?;
+            o.flush()
         } else {
             let mut o = std::io::stdout();
-            let _ = o.write_all(s);
-            let _ = o.flush();
+            o.write_all(s)?;
+            o.flush()
         }
     }
     pub fn get_const(&self, name: &str) -> Value {
@@ -8171,7 +8165,22 @@ impl RubyHost {
             }
             // `File < IO`, and IO includes `File::Constants` and Enumerable.
             "IO" => own(&["File::Constants", "Enumerable"]),
-            "File" => own(&["IO", "File::Constants", "Enumerable"]),
+            "File" | "BasicSocket" => own(&["IO", "File::Constants", "Enumerable"]),
+            "TCPSocket" => own(&[
+                "IPSocket",
+                "BasicSocket",
+                "IO",
+                "File::Constants",
+                "Enumerable",
+            ]),
+            "TCPServer" => own(&[
+                "TCPSocket",
+                "IPSocket",
+                "BasicSocket",
+                "IO",
+                "File::Constants",
+                "Enumerable",
+            ]),
             // A user-defined `module M`: prepends, itself, then its includes.
             // A module has no superclass, so the `Object`/`Kernel`/`BasicObject`
             // tail a class carries must not appear — `module B; include A; end`
@@ -8462,6 +8471,8 @@ impl RubyHost {
                 | "Etc"
                 | "CGI"
                 | "Timeout"
+                | "Signal"
+                | "Process"
                 // `GC`/`ObjectSpace` are modeled as class-refs so their module
                 // methods dispatch through `dispatch_classref` (GC control is a
                 // no-op here; ObjectSpace's heap enumeration is limited).
@@ -8496,26 +8507,21 @@ impl RubyHost {
             Some(IoCell::Stdout) => "#<IO:<STDOUT>>".to_string(),
             Some(IoCell::Stderr) => "#<IO:<STDERR>>".to_string(),
             Some(IoCell::Stdin) => "#<IO:<STDIN>>".to_string(),
-            Some(IoCell::File { file, path }) => {
-                if file.is_some() {
-                    format!("#<File:{path}>")
-                } else {
-                    format!("#<File:{path} (closed)>")
-                }
-            }
-            Some(IoCell::TcpListener { listener, local }) => {
-                if listener.is_some() {
-                    format!("#<TCPServer:{local}>")
-                } else {
-                    "#<TCPServer: (closed)>".to_string()
-                }
-            }
-            Some(IoCell::TcpStream { stream, peer, .. }) => {
-                if stream.is_some() {
-                    format!("#<TCPSocket:{peer}>")
-                } else {
-                    "#<TCPSocket: (closed)>".to_string()
-                }
+            Some(IoCell::Stream(s)) => {
+                let name = match &s.path {
+                    Some(p) => p.clone(),
+                    None if s.closed() => String::new(),
+                    None => match &s.address {
+                        Some(a) => format!("fd {}, {a}", s.fd),
+                        None => format!("fd {}", s.fd),
+                    },
+                };
+                let state = match (s.closed(), name.is_empty()) {
+                    (false, _) => "",
+                    (true, true) => "(closed)",
+                    (true, false) => " (closed)",
+                };
+                format!("#<{}:{name}{state}>", s.class)
             }
             None => "#<IO:(invalid)>".to_string(),
         }
@@ -9926,6 +9932,18 @@ impl RubyHost {
         })
     }
 
+    /// The signal a pending `SignalException` stands for.
+    pub fn pending_signal_number(&self) -> Option<i32> {
+        let exc = self.pending_exc.as_ref()?;
+        if !self.is_a(exc, "SignalException") {
+            return None;
+        }
+        match self.ivar_of(exc, "signo") {
+            Value::Int(n) => Some(n as i32),
+            _ => None,
+        }
+    }
+
     /// Register a `Kernel#at_exit` proc.
     pub fn register_at_exit(&mut self, p: Value) {
         self.at_exit_procs.push(p);
@@ -10187,12 +10205,22 @@ impl RubyHost {
                 Some(RObj::Fiber { .. }) => "#<Fiber (created)>".to_string(),
                 Some(RObj::Binding { .. }) => format!("#<Binding:{}>", self.object_address(v)),
                 Some(RObj::Thread { id }) => {
-                    let alive = self
-                        .threads
-                        .get(id as usize)
-                        .map(|t| !t.done.load(std::sync::atomic::Ordering::SeqCst))
-                        .unwrap_or(false);
-                    format!("#<Thread:{id:#x} {}>", if alive { "run" } else { "dead" })
+                    let cell = &self.threads[id as usize];
+                    let state = match &cell.control {
+                        _ if cell.done => "dead",
+                        Some(c) if c.is_sleeping() => "sleep_forever",
+                        _ => "run",
+                    };
+                    let origin = match cell.origin.as_str() {
+                        "" => String::new(),
+                        o => format!(" {o}"),
+                    };
+                    let name = match self.ivar_of(v, "__name") {
+                        Value::Undef => String::new(),
+                        n => format!("@{}", self.to_s(&n)),
+                    };
+                    let state = state.trim_end_matches("_forever");
+                    format!("#<Thread:{}{name}{origin} {state}>", self.object_address(v))
                 }
                 Some(RObj::IoHandle { id }) => self.io_inspect_str(id),
                 // An endless/beginless Range stores its open side as an i64
@@ -13034,8 +13062,8 @@ pub fn run_main(chunk: Chunk) -> Result<Value, String> {
     // `rescue SystemExit` stops it — and only arriving here makes it an exit.
     if r.is_err() {
         if let Some(code) = with_host(|h| h.pending_system_exit()) {
-            with_host(|h| h.pending_exc = None);
             let code = run_at_exit_handlers().unwrap_or(code);
+            with_host(|h| h.pending_exc = None);
             // Embedded (output captured): the run ends here, not the process.
             if with_host(|h| h.capturing()) {
                 with_host(|h| h.exit_status = Some(code));
@@ -13046,6 +13074,18 @@ pub fn run_main(chunk: Chunk) -> Result<Value, String> {
             use std::io::Write;
             let _ = std::io::stdout().flush();
             std::process::exit(code);
+        }
+    }
+    // An uncaught `SignalException` ends the process by that signal, only an
+    // `Interrupt` being reported first.
+    if let Some(sig) = with_host(|h| h.pending_signal_number()).filter(|_| r.is_err()) {
+        if with_host(|h| !h.capturing()) {
+            let report = uncaught_report().filter(|_| sig == libc::SIGINT);
+            run_at_exit_handlers();
+            if let Some(text) = report {
+                eprintln!("{text}");
+            }
+            crate::process::die_by_signal(sig);
         }
     }
     // An uncaught Ruby exception prints in MRI's shape (`<src>:<line>:in '<ctx>':
@@ -13062,7 +13102,7 @@ pub fn run_main(chunk: Chunk) -> Result<Value, String> {
 /// Format the pending uncaught exception, running a user `detailed_message` /
 /// `message` / `to_s` override first. The exception is taken off the pending
 /// slot while that user code runs, so the call starts with a clean state.
-fn uncaught_report() -> Option<String> {
+pub fn uncaught_report() -> Option<String> {
     let exc = with_host(|h| h.pending_exc.take())?;
     let detailed = crate::builtins::uncaught_detailed_message(&exc);
     with_host(|h| {
@@ -13079,8 +13119,20 @@ fn uncaught_report() -> Option<String> {
 /// other exception; `None` when every handler returned normally.
 pub fn run_at_exit_handlers() -> Option<i32> {
     let mut status = None;
-    while let Some(p) = with_host(|h| h.at_exit_procs.pop()) {
-        if let Err(e) = call_proc(&p, &[]) {
+    // What ended the program is `$!` to the handlers.
+    with_host(|h| {
+        if let Some(e) = h.pending_exc.take() {
+            h.set_global("!", e);
+        }
+    });
+    // `trap("EXIT")` runs ahead of the `at_exit` handlers.
+    let trap = with_host(|h| h.traps.shift_remove(&0));
+    let mut next = trap.filter(|t| with_host(|h| h.as_str(t)).is_none());
+    let is_trap = next.is_some();
+    let trap_args = [Value::Int(0)];
+    let mut args = if is_trap { &trap_args[..] } else { &[] };
+    while let Some(p) = next.take().or_else(|| with_host(|h| h.at_exit_procs.pop())) {
+        if let Err(e) = call_proc(&p, std::mem::take(&mut args)) {
             with_host(|h| {
                 h.signal = None;
                 h.error = None;
@@ -13095,6 +13147,7 @@ pub fn run_at_exit_handlers() -> Option<i32> {
             }
         }
     }
+    crate::io::flush_all();
     status
 }
 
@@ -13480,6 +13533,9 @@ fn run_method(
             "stack level too deep: {}",
             method_name.as_deref().unwrap_or("(unknown)")
         ));
+    }
+    if crate::thread::poll_interrupts()? {
+        return Ok(Value::Undef);
     }
     // AOP weave. Fast path: `intercepts::any()` is an O(1) empty-check, so a call
     // with no registered advice pays only one bool test and takes `None`. The
@@ -14352,25 +14408,55 @@ pub fn current_fiber() -> Value {
     v
 }
 
-/// `Thread.current` — a stable `Thread` object for the running OS thread, cached
-/// per-thread. It is handle-less (already running, nothing to join); `alive?` is
-/// true and `join`/`value` are no-ops that return it/nil.
+/// Register a `Thread` object for `cell`.
+fn alloc_thread(cell: ThreadCell) -> Value {
+    with_host(|h| {
+        let id = h.threads.len() as u32;
+        h.threads.push(cell);
+        let v = h.alloc(RObj::Thread { id });
+        h.threads[id as usize].object = v.clone();
+        v
+    })
+}
+
+/// `Thread.current` — the `Thread` object of the running OS thread.
 pub fn current_thread() -> Value {
     if let Some(v) = CURRENT_THREAD.with(|c| c.borrow().clone()) {
         return v;
     }
-    let v = with_host(|h| {
-        let id = h.threads.len() as u32;
-        h.threads.push(ThreadCell {
-            handle: None,
-            result: Arc::new(Mutex::new(None)),
-            exc: Arc::new(Mutex::new(None)),
-            done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        });
-        h.alloc(RObj::Thread { id })
+    let v = alloc_thread(ThreadCell {
+        result: None,
+        exc: None,
+        done: false,
+        control: Some(crate::thread::control()),
+        origin: String::new(),
+        object: Value::Undef,
     });
     CURRENT_THREAD.with(|c| *c.borrow_mut() = Some(v.clone()));
     v
+}
+
+/// Record the calling thread as the program's main one.
+pub fn set_main_thread() {
+    let t = current_thread();
+    let id = crate::thread::control().id;
+    with_host(|h| h.main_thread = Some((id, t)));
+    crate::thread::set_main();
+}
+
+/// Whether the calling thread is the program's main one.
+pub fn on_main_thread() -> bool {
+    let id = crate::thread::control().id;
+    with_host(|h| h.main_thread.as_ref().map_or(true, |(m, _)| *m == id))
+}
+
+/// `Thread.main`.
+pub fn main_thread() -> Value {
+    with_host(|h| h.main_thread.as_ref().map(|(_, t)| t.clone())).unwrap_or_else(current_thread)
+}
+
+pub fn is_current_thread(thread: &Value) -> bool {
+    current_thread() == *thread
 }
 
 /// Access this thread's fiber table.
@@ -14524,274 +14610,202 @@ pub fn fiber_alive(fiber: &Value) -> bool {
 
 // ---- Thread (real OS threads serialized by the GVL) ------------------------
 
-/// `Thread.new { ... }` — spawn an OS thread running `block` under the GVL.
-/// The spawner holds the GVL, so the new thread blocks on `gvl_enter` until the
-/// spawner releases it (at `join`/`value`/`sleep`), giving MRI's one-Ruby-thread-
-/// at-a-time semantics. Returns a `Thread` object.
-pub fn spawn_thread(block: Value) -> Value {
-    use std::sync::atomic::AtomicBool;
-    let result: Arc<Mutex<Option<Result<Value, String>>>> = Arc::new(Mutex::new(None));
-    let exc: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-    let done = Arc::new(AtomicBool::new(false));
-    let (r2, e2, d2) = (result.clone(), exc.clone(), done.clone());
-    // Capture the spawner's VM so the child shares this program's heap (not a
-    // fresh one). Cloning the `Arc` here is safe even though we hold the GVL:
-    // it only bumps the refcount, it does not lock or swap the current VM.
-    let parent_vm = current_vm();
-    let handle = std::thread::spawn(move || {
-        // Bind this OS thread to the parent's VM before running any Ruby, so its
-        // `gvl_enter` locks the shared host (and blocks until the spawner yields
-        // the GVL) instead of creating an isolated one.
-        install_current_vm(parent_vm);
-        let (out, raised) = run_thread_body(&block);
-        *r2.lock().unwrap() = Some(out);
-        *e2.lock().unwrap() = raised;
-        d2.store(true, std::sync::atomic::Ordering::SeqCst);
+/// The stack of a Ruby thread: as deep as the main one, since the recursion
+/// guard counts frames, not bytes.
+const THREAD_STACK: usize = 64 << 20;
+
+/// `Thread.new(*args) { |*args| … }` — spawn an OS thread running `block` under
+/// the GVL. The new thread waits for its spawner to release it, giving MRI's
+/// one-Ruby-thread-at-a-time semantics.
+pub fn spawn_thread(block: Value, args: Vec<Value>) -> Result<Value, String> {
+    let origin = crate::builtins::block_origin(&block);
+    let thread = alloc_thread(ThreadCell {
+        result: None,
+        exc: None,
+        done: false,
+        control: None,
+        origin,
+        object: Value::Undef,
+    });
+    with_host(|h| h.live_threads += 1);
+    // The child shares this program's heap. Cloning the handle only bumps its
+    // refcount; it neither locks nor swaps the current VM.
+    let vm = current_vm();
+    let me = thread.clone();
+    let spawned = std::thread::Builder::new()
+        .stack_size(THREAD_STACK)
+        .spawn(move || {
+            install_current_vm(vm);
+            CURRENT_THREAD.with(|c| *c.borrow_mut() = Some(me.clone()));
+            with_gvl(|| run_thread_body(&me, &block, &args));
+            crate::thread::wake_parked();
+            // The cached object belongs to a heap this thread is leaving.
+            CURRENT_THREAD.with(|c| *c.borrow_mut() = None);
+        });
+    if let Err(e) = spawned {
+        with_host(|h| h.live_threads -= 1);
+        return Err(crate::builtins::raise_exc(
+            "ThreadError",
+            &format!("can't create Thread: {e}"),
+        ));
+    }
+    crate::thread::thread_started();
+    Ok(thread)
+}
+
+/// Run `f` on the cell of a `Thread` object.
+fn with_thread_cell<R>(thread: &Value, f: impl FnOnce(&mut ThreadCell) -> R) -> Option<R> {
+    with_host(|h| match h.obj(thread) {
+        Some(RObj::Thread { id }) => {
+            let id = *id as usize;
+            h.threads.get_mut(id).map(f)
+        }
+        _ => None,
+    })
+}
+
+/// The body an OS thread runs, under the GVL: a fresh execution context, the
+/// block, and the outcome published for `join`/`value`.
+fn run_thread_body(me: &Value, block: &Value, args: &[Value]) {
+    let control = crate::thread::control();
+    with_thread_cell(me, |c| c.control = Some(control.clone()));
+    let fresh = FiberContext {
+        frames: vec![fiber_root_frame()],
+        ..FiberContext::default()
+    };
+    with_host(|h| {
+        h.install_fiber_ctx(fresh);
+        for g in THREAD_GLOBALS {
+            h.set_global(g, Value::Undef);
+        }
+    });
+    let r = call_proc(block, args);
+    let exc = match r {
+        Err(_) => with_host(|h| h.take_pending_exc()),
+        Ok(_) => None,
+    };
+    with_host(|h| h.signal = None);
+    let r = match r {
+        // `Thread#kill` and `Thread.exit` end the thread without a value.
+        _ if control.killed.load(std::sync::atomic::Ordering::SeqCst) => Ok(Value::Undef),
+        r => r,
+    };
+    let is_exit = exc
+        .as_ref()
+        .is_some_and(|e| with_host(|h| h.class_of(e)) == "SystemExit");
+    if let (Err(e), false) = (&r, is_exit) {
+        crate::thread::report_failure(me, exc.as_ref(), e);
+    }
+    if let (true, Some(e)) = (is_exit, &exc) {
+        // `exit` in a thread ends the program, from the main thread.
+        crate::thread::raise_in_main(e);
+    }
+    with_thread_cell(me, |c| {
+        c.result = Some(if is_exit { Ok(Value::Undef) } else { r });
+        c.exc = exc.filter(|_| !is_exit);
+        c.done = true;
     });
     with_host(|h| {
-        let id = h.threads.len() as u32;
-        h.threads.push(ThreadCell {
-            handle: Some(handle),
-            result,
-            exc,
-            done,
-        });
-        h.alloc(RObj::Thread { id })
-    })
-}
-
-/// The body an OS thread runs: acquire the GVL, install a fresh execution context
-/// (so this thread's frames/scope/signal don't clobber the spawner's, which live
-/// in the shared host), run the block, then restore the spawner's context. On a
-/// raise, the exception object is captured before the context is torn down.
-fn run_thread_body(block: &Value) -> (Result<Value, String>, Option<Value>) {
-    with_gvl(|| {
-        let fresh = FiberContext {
-            frames: vec![fiber_root_frame()],
-            ..FiberContext::default()
-        };
-        let saved = with_host(|h| h.install_fiber_ctx(fresh));
-        let r = call_proc(block, &[]);
-        let raised = if r.is_err() {
-            with_host(|h| h.take_pending_exc())
-        } else {
-            None
-        };
-        with_host(|h| h.install_fiber_ctx(saved));
-        (r, raised)
-    })
-}
-
-/// `Thread#join`/`#value` — release the GVL, wait for the OS thread to finish,
-/// reacquire, and return its stored outcome (an `Err` is the raised exception,
-/// re-raised by `value` / by `join` when it propagates). Idempotent: only the
-/// first call owns the `JoinHandle`; later calls just read the result.
-pub fn thread_join(thread: &Value) -> Result<Value, String> {
-    let id = match with_host(|h| h.obj(thread).cloned()) {
-        Some(RObj::Thread { id }) => id as usize,
-        _ => return Err("not a thread".into()),
-    };
-    let handle = with_host(|h| h.threads.get_mut(id).and_then(|t| t.handle.take()));
-    if let Some(handle) = handle {
-        // Drop the GVL so the spawned thread can actually run, then wait for it.
-        gvl_blocking(move || {
-            let _ = handle.join();
-        });
-    }
-    let (result, raised) = with_host(|h| {
-        h.threads
-            .get(id)
-            .map(|t| {
-                (
-                    t.result.lock().unwrap().clone(),
-                    t.exc.lock().unwrap().clone(),
-                )
-            })
-            .unwrap_or((None, None))
+        h.live_threads -= 1;
+        h.install_fiber_ctx(FiberContext::default());
     });
-    // Re-raise the real exception object so a `rescue => e` binds it (with
-    // `#message`/`#class`), matching MRI's `Thread#value`.
-    if let Some(exc) = raised {
+}
+
+/// What a finished thread left: its value, or its exception raised again.
+pub fn thread_outcome(thread: &Value) -> Result<Value, String> {
+    let (result, exc) =
+        with_thread_cell(thread, |c| (c.result.clone(), c.exc.clone())).unwrap_or((None, None));
+    if let (Some(Err(_)), Some(exc)) = (&result, exc) {
         with_host(|h| h.set_pending_exc(exc));
     }
     result.unwrap_or(Ok(Value::Undef))
 }
 
+/// Whether a finished thread ended with an exception.
+pub fn thread_failed(thread: &Value) -> bool {
+    with_thread_cell(thread, |c| matches!(c.result, Some(Err(_)))).unwrap_or(false)
+}
+
 /// `Thread#alive?` — true until the body has finished.
 pub fn thread_alive(thread: &Value) -> bool {
-    match with_host(|h| h.obj(thread).cloned()) {
-        Some(RObj::Thread { id }) => with_host(|h| {
-            h.threads
-                .get(id as usize)
-                .map(|t| !t.done.load(std::sync::atomic::Ordering::SeqCst))
-                .unwrap_or(false)
-        }),
-        _ => false,
-    }
+    with_thread_cell(thread, |c| !c.done).unwrap_or(false)
 }
 
-// ---- Queue / SizedQueue (thread-safe, blocking) ----------------------------
+pub fn thread_control(thread: &Value) -> Option<Arc<crate::thread::Control>> {
+    with_thread_cell(thread, |c| c.control.clone()).flatten()
+}
 
-/// Register a new queue (`cap = Some(n)` → `SizedQueue`). Returns its id, stored
-/// in the object's `__qid` ivar.
-pub fn new_queue(cap: Option<usize>) -> u32 {
+/// `Thread.list`: the main thread and every live one.
+pub fn live_thread_list() -> Value {
+    current_thread();
     with_host(|h| {
-        let id = h.queues.len() as u32;
-        h.queues.push(Arc::new(QueueSync {
-            data: Mutex::new(QueueData {
-                items: std::collections::VecDeque::new(),
-                closed: false,
-                cap,
-            }),
-            cv: std::sync::Condvar::new(),
-        }));
-        id
+        let list = h
+            .threads
+            .iter()
+            .filter(|t| !t.done)
+            .map(|t| t.object.clone())
+            .collect();
+        h.new_array(list)
     })
 }
 
-/// Clone the queue's shared sync handle out of the host so blocking waits happen
-/// without holding the GVL.
-fn queue_sync(id: u32) -> Option<Arc<QueueSync>> {
-    with_host(|h| h.queues.get(id as usize).cloned())
-}
-
-/// `Queue#push(v)` — append and wake a waiter. A `SizedQueue` blocks (GVL
-/// released) while full, unless `non_block` (then raises `ThreadError`).
-pub fn queue_push(id: u32, v: Value, non_block: bool) -> Result<Value, String> {
-    let q = match queue_sync(id) {
-        Some(q) => q,
-        None => return Ok(Value::Undef),
-    };
-    let full = {
-        let d = q.data.lock().unwrap();
-        d.cap.is_some_and(|c| d.items.len() >= c)
-    };
-    if full {
-        if non_block {
-            return Err(crate::builtins::raise_exc("ThreadError", "queue full"));
-        }
-        gvl_blocking(|| {
-            let mut d = q.data.lock().unwrap();
-            while d.cap.is_some_and(|c| d.items.len() >= c) && !d.closed {
-                d = q.cv.wait(d).unwrap();
-            }
-        });
-    }
-    {
-        let mut d = q.data.lock().unwrap();
-        if d.closed {
-            return Err(crate::builtins::raise_exc(
-                "ClosedQueueError",
-                "queue closed",
-            ));
-        }
-        d.items.push_back(v);
-    }
-    q.cv.notify_all();
-    Ok(Value::Undef)
-}
-
-/// `Queue#pop` — remove the front; if empty, block (GVL released) until a `push`,
-/// unless `non_block` (raise `ThreadError`) or the queue is closed and drained
-/// (return `nil`).
-pub fn queue_pop(id: u32, non_block: bool) -> Result<Value, String> {
-    let q = match queue_sync(id) {
-        Some(q) => q,
-        None => return Ok(Value::Undef),
-    };
-    loop {
-        {
-            let mut d = q.data.lock().unwrap();
-            if let Some(v) = d.items.pop_front() {
-                drop(d);
-                q.cv.notify_all(); // wake a SizedQueue push blocked on a full queue
-                return Ok(v);
-            }
-            if d.closed {
-                return Ok(Value::Undef);
-            }
-        }
-        if non_block {
-            return Err(crate::builtins::raise_exc("ThreadError", "queue empty"));
-        }
-        // Empty: release the GVL so a producer can run, and park until a push.
-        gvl_blocking(|| {
-            let mut d = q.data.lock().unwrap();
-            while d.items.is_empty() && !d.closed {
-                d = q.cv.wait(d).unwrap();
-            }
-        });
-    }
-}
-
-/// `Queue#length`/`#size`.
-pub fn queue_len(id: u32) -> usize {
-    queue_sync(id).map_or(0, |q| q.data.lock().unwrap().items.len())
-}
-
-/// `Queue#close` — no more pushes; blocked pops drain then return `nil`.
-pub fn queue_close(id: u32) {
-    if let Some(q) = queue_sync(id) {
-        q.data.lock().unwrap().closed = true;
-        q.cv.notify_all();
-    }
-}
-
-/// `Queue#closed?`.
-pub fn queue_closed(id: u32) -> bool {
-    queue_sync(id).is_some_and(|q| q.data.lock().unwrap().closed)
-}
-
-/// `Queue#clear`.
-pub fn queue_clear(id: u32) {
-    if let Some(q) = queue_sync(id) {
-        q.data.lock().unwrap().items.clear();
-    }
-}
-
-// ---- ConditionVariable -----------------------------------------------------
-
-/// Register a new `ConditionVariable`; returns its id (the `__cvid` ivar).
-pub fn new_condvar() -> u32 {
+/// In the child of a `fork`: this thread is the only one, and the main one.
+pub fn after_fork() {
+    let me = current_thread();
     with_host(|h| {
-        let id = h.condvars.len() as u32;
-        h.condvars.push(Arc::new(CondVarSync {
-            gen: Mutex::new(0),
-            cv: std::sync::Condvar::new(),
-        }));
-        id
-    })
-}
-
-fn condvar_sync(id: u32) -> Option<Arc<CondVarSync>> {
-    with_host(|h| h.condvars.get(id as usize).cloned())
-}
-
-/// `ConditionVariable#wait(mutex)` — release the GVL and park until `signal`/
-/// `broadcast` bumps the generation past the value captured while holding the
-/// mutex (so a signal delivered after we start waiting is never missed). The
-/// caller unlocks the Ruby `mutex` before and relocks it after.
-pub fn condvar_wait(id: u32) {
-    let Some(c) = condvar_sync(id) else { return };
-    gvl_blocking(|| {
-        let mut g = c.gen.lock().unwrap();
-        let start = *g;
-        while *g == start {
-            g = c.cv.wait(g).unwrap();
+        h.live_threads = 0;
+        h.parked_forever = 0;
+        for i in 0..h.threads.len() {
+            h.threads[i].done = true;
         }
     });
+    with_thread_cell(&me, |c| c.done = false);
+    set_main_thread();
 }
 
-/// `ConditionVariable#signal` (`all = false`) / `#broadcast` (`all = true`).
-pub fn condvar_notify(id: u32, all: bool) {
-    if let Some(c) = condvar_sync(id) {
-        *c.gen.lock().unwrap() += 1;
-        if all {
-            c.cv.notify_all();
-        } else {
-            c.cv.notify_one();
-        }
+/// End a forked child whose block answered `r`, as a program ends: `at_exit`
+/// handlers, an uncaught exception reported, buffers written.
+pub fn finish_child(r: Result<Value, String>) -> ! {
+    std::process::exit(finish_program(r))
+}
+
+/// Run the end of a program that answered `r` and give its exit status.
+fn finish_program(r: Result<Value, String>) -> i32 {
+    let mut code = 0;
+    with_host(|h| h.signal = None);
+    if let Err(e) = r {
+        code = match with_host(|h| h.pending_system_exit()) {
+            Some(code) => code,
+            None => {
+                eprintln!("{}", uncaught_report().unwrap_or(e));
+                1
+            }
+        };
     }
+    run_at_exit_handlers().unwrap_or(code)
+}
+
+/// The tag that unwinds a killed thread; no `catch` can name it.
+const KILL_TAG: Value = Value::Int(i64::MIN);
+
+fn timeout_tag(token: u64) -> Value {
+    Value::Int(i64::MIN + 1 + token as i64)
+}
+
+/// Unwind the thread: `ensure` clauses run, `rescue` clauses do not.
+pub fn raise_kill_signal() {
+    with_host(|h| h.signal = Some(Signal::Throw(KILL_TAG, Value::Undef)));
+}
+
+/// Unwind to the `Timeout.timeout` with this token.
+pub fn raise_timeout_signal(token: u64) {
+    with_host(|h| h.signal = Some(Signal::Throw(timeout_tag(token), Value::Undef)));
+}
+
+/// Whether the thread is unwinding to that `Timeout.timeout`, which it now has
+/// reached.
+pub fn take_timeout_signal(token: u64) -> bool {
+    take_throw(&timeout_tag(token)).is_some()
 }
 
 // ---- SQLite3 side table ---------------------------------------------------
@@ -15143,79 +15157,45 @@ pub fn fiddle_read_cstr_or_len(addr: u64, size: i64) -> String {
 
 // ---- IO / File side table -------------------------------------------------
 
-/// Register an owned `std::fs::File` (opened by `File.open`/`File.read`/…) in the
-/// host side table and return a fresh `IoHandle` value pointing at it.
-pub fn io_alloc_file(file: std::fs::File, path: String) -> Value {
-    with_host(|h| {
-        let id = h.io_handles.len() as u32;
-        h.io_handles.push(IoCell::File {
-            file: Some(file),
-            path,
-        });
-        h.alloc(RObj::IoHandle { id })
-    })
-}
-
 /// The `io_handles` index behind an `IoHandle` value, if `v` is one.
-fn io_id(v: &Value) -> Option<u32> {
-    match with_host(|h| h.obj(v).cloned()) {
-        Some(RObj::IoHandle { id }) => Some(id),
+pub fn io_id(v: &Value) -> Option<u32> {
+    with_host(|h| match h.obj(v) {
+        Some(RObj::IoHandle { id }) => Some(*id),
         _ => None,
-    }
-}
-
-/// `IO#fileno` and `IO#tty?` for one handle: the OS descriptor and whether it
-/// is a terminal. A standard stream answers its fixed descriptor; a closed
-/// file is an error, as is a socket (which has no `fileno` here).
-pub fn io_fd_info(v: &Value) -> Result<(i64, bool), String> {
-    use std::io::IsTerminal;
-    let id = io_id(v).ok_or("not an IO")?;
-    with_host(|h| match h.io_handles.get(id as usize) {
-        Some(IoCell::Stdin) => Ok((0, h.stdin.is_terminal())),
-        Some(IoCell::Stdout) => Ok((1, std::io::stdout().is_terminal())),
-        Some(IoCell::Stderr) => Ok((2, std::io::stderr().is_terminal())),
-        Some(IoCell::File { file: Some(f), .. }) => {
-            #[cfg(unix)]
-            let fd = i64::from(std::os::unix::io::AsRawFd::as_raw_fd(f));
-            #[cfg(not(unix))]
-            let fd = -1;
-            Ok((fd, f.is_terminal()))
-        }
-        Some(IoCell::File { file: None, .. }) => Err("closed stream".to_string()),
-        _ => Err("not an IO".to_string()),
     })
-}
-
-/// Whether this handle is closed (`File#closed?`). Standard streams never close.
-pub fn io_closed(v: &Value) -> bool {
-    match io_id(v) {
-        Some(id) => with_host(|h| {
-            matches!(
-                h.io_handles.get(id as usize),
-                Some(IoCell::File { file: None, .. })
-            )
-        }),
-        None => false,
-    }
 }
 
 /// Write `s` as program output on stdout — the funnel `puts`/`print`/`p` and
 /// the other Kernel writers use, so an embedder's capture catches them all.
-pub fn write_stdout(s: &str) {
-    write_stdout_bytes(s.as_bytes());
+pub fn write_stdout(s: &str) -> Result<(), String> {
+    write_stdout_bytes(s.as_bytes())
+}
+
+/// Write to the process's own stdout or stderr, a failure being the error MRI
+/// raises (`Errno::EPIPE` once a pipeline's reader is gone).
+fn standard_write(s: &[u8], stderr: bool) -> Result<(), String> {
+    with_host(|h| h.write_out(s, stderr)).map_err(|e| {
+        crate::io::errno_error(
+            e.raw_os_error().unwrap_or(libc::EIO),
+            "rb_sys_fail_on_write",
+            Some(if stderr { "<STDERR>" } else { "<STDOUT>" }),
+        )
+    })
 }
 
 /// [`write_stdout`] for output that is bytes rather than text (a byte String).
-pub fn write_stdout_bytes(s: &[u8]) {
-    if !redirected_write("stdout", s) {
-        with_host(|h| h.write_out(s, false));
+pub fn write_stdout_bytes(s: &[u8]) -> Result<(), String> {
+    if redirected_write("stdout", s) {
+        return Ok(());
     }
+    standard_write(s, false)
 }
 
 /// Write `s` as program output on stderr (`warn`, `$stderr.write`).
 pub fn write_stderr(s: &str) {
     if !redirected_write("stderr", s.as_bytes()) {
-        with_host(|h| h.write_out(s.as_bytes(), true));
+        // Nowhere is left to report a failure to.
+        let _ = with_host(|h| h.write_out(s.as_bytes(), true));
     }
 }
 
@@ -15249,90 +15229,21 @@ fn redirected_write(global: &str, s: &[u8]) -> bool {
     true
 }
 
-/// `IO#write` for one already-stringified chunk; returns the byte count written.
-pub fn io_write_str(v: &Value, s: &str) -> Result<usize, String> {
-    io_write_bytes(v, s.as_bytes())
-}
-
-/// [`io_write_str`] for bytes; answers the byte count written.
-pub fn io_write_bytes(v: &Value, s: &[u8]) -> Result<usize, String> {
-    use std::io::Write;
-    let id = io_id(v).ok_or("not an IO")?;
-    // The standard streams route through the host's output funnel rather than
-    // the process fds, so a capturing embedder sees them.
-    if with_host(|h| matches!(h.io_handles.get(id as usize), Some(IoCell::Stdout))) {
-        write_stdout_bytes(s);
-        return Ok(s.len());
-    }
-    if with_host(|h| matches!(h.io_handles.get(id as usize), Some(IoCell::Stderr))) {
-        if !redirected_write("stderr", s) {
-            with_host(|h| h.write_out(s, true));
+/// Write to `\$stdout`/`\$stderr` themselves: through the host's output funnel
+/// rather than the process descriptors, so a capturing embedder sees it.
+pub fn io_write_standard(v: &Value, s: &[u8]) -> Result<usize, String> {
+    let stderr = match io_id(v) {
+        Some(0) => false,
+        Some(1) => true,
+        _ => {
+            return Err(crate::builtins::raise_exc(
+                "IOError",
+                "not opened for writing",
+            ))
         }
-        return Ok(s.len());
-    }
-    with_host(|h| match h.io_handles.get_mut(id as usize) {
-        Some(IoCell::Stdout) | Some(IoCell::Stderr) => unreachable!("handled above"),
-        Some(IoCell::Stdin) => Err("not opened for writing".to_string()),
-        Some(IoCell::File { file: Some(f), .. }) => {
-            f.write_all(s).map(|_| s.len()).map_err(|e| e.to_string())
-        }
-        Some(IoCell::File { file: None, .. }) => Err("closed stream".to_string()),
-        Some(IoCell::TcpListener { .. }) | Some(IoCell::TcpStream { .. }) => {
-            Err("not an IO".to_string())
-        }
-        None => Err("not an IO".to_string()),
-    })
-}
-
-/// `IO#read` (no length): read everything remaining from the current position.
-pub fn io_read_all(v: &Value) -> Result<String, String> {
-    use std::io::Read;
-    let id = io_id(v).ok_or("not an IO")?;
-    with_host(|h| {
-        let mut s = String::new();
-        match h.io_handles.get_mut(id as usize) {
-            Some(IoCell::File { file: Some(f), .. }) => {
-                f.read_to_string(&mut s).map_err(|e| e.to_string())?;
-                Ok(s)
-            }
-            Some(IoCell::File { file: None, .. }) => Err("closed stream".to_string()),
-            Some(IoCell::Stdin) => {
-                h.stdin.read_to_string(&mut s).map_err(|e| e.to_string())?;
-                Ok(s)
-            }
-            Some(IoCell::Stdout) | Some(IoCell::Stderr) => {
-                Err("not opened for reading".to_string())
-            }
-            Some(IoCell::TcpListener { .. }) | Some(IoCell::TcpStream { .. }) => {
-                Err("not an IO".to_string())
-            }
-            None => Err("not an IO".to_string()),
-        }
-    })
-}
-
-/// Run `op` on the open `std::fs::File` behind a `File` handle. A closed file is
-/// `closed stream`; a standard stream or socket is not seekable here.
-pub fn io_with_file<T>(
-    v: &Value,
-    op: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>,
-) -> Result<T, String> {
-    let id = io_id(v).ok_or("not an IO")?;
-    with_host(|h| match h.io_handles.get_mut(id as usize) {
-        Some(IoCell::File { file: Some(f), .. }) => op(f).map_err(|e| e.to_string()),
-        Some(IoCell::File { file: None, .. }) => Err("closed stream".to_string()),
-        _ => Err("Illegal seek".to_string()),
-    })
-}
-
-/// `IO#read(length)`: up to `length` bytes from the current position.
-pub fn io_read_bytes(v: &Value, length: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    io_with_file(v, |f| {
-        let mut buf = Vec::with_capacity(length);
-        f.take(length as u64).read_to_end(&mut buf)?;
-        Ok(buf)
-    })
+    };
+    standard_write(s, stderr)?;
+    Ok(s.len())
 }
 
 /// The `IO#lineno` counter of a handle (lines read by `gets` and friends).
@@ -15354,12 +15265,10 @@ pub fn io_set_lineno(v: &Value, n: i64) {
 pub fn io_sync(v: &Value) -> bool {
     let Some(id) = io_id(v) else { return false };
     with_host(|h| {
-        h.io_syncs.get(&id).copied().unwrap_or_else(|| {
-            matches!(
-                h.io_handles.get(id as usize),
-                Some(IoCell::Stderr | IoCell::TcpStream { .. } | IoCell::TcpListener { .. })
-            )
-        })
+        h.io_syncs
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| matches!(h.io_handles.get(id as usize), Some(IoCell::Stderr)))
     })
 }
 
@@ -15370,360 +15279,14 @@ pub fn io_set_sync(v: &Value, on: bool) {
     }
 }
 
-/// `IO#gets`: read one line up to and including the next `\n` (or EOF). Returns
-/// nil at EOF. Byte-oriented so the file cursor advances line by line.
-pub fn io_gets(v: &Value) -> Result<Value, String> {
-    use std::io::Read;
-    let id = io_id(v).ok_or("not an IO")?;
-    with_host(|h| {
-        let mut buf: Vec<u8> = Vec::new();
-        loop {
-            let mut one = [0u8; 1];
-            let n = match h.io_handles.get_mut(id as usize) {
-                Some(IoCell::File { file: Some(f), .. }) => f.read(&mut one),
-                Some(IoCell::File { file: None, .. }) => return Err("closed stream".to_string()),
-                Some(IoCell::Stdin) => h.stdin.read(&mut one),
-                Some(IoCell::Stdout) | Some(IoCell::Stderr) => {
-                    return Err("not opened for reading".to_string())
-                }
-                Some(IoCell::TcpListener { .. }) | Some(IoCell::TcpStream { .. }) => {
-                    return Err("not an IO".to_string())
-                }
-                None => return Err("not an IO".to_string()),
-            };
-            match n {
-                Ok(0) => break,
-                Ok(_) => {
-                    buf.push(one[0]);
-                    if one[0] == b'\n' {
-                        break;
-                    }
-                }
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        if buf.is_empty() {
-            Ok(Value::Undef)
-        } else {
-            Ok(h.new_string(String::from_utf8_lossy(&buf).into_owned()))
-        }
-    })
-}
-
-/// `IO#readlines`/`#each_line`: the remaining lines, each keeping its `\n`.
-pub fn io_readlines(v: &Value) -> Result<Vec<Value>, String> {
-    let all = io_read_all(v)?;
-    Ok(with_host(|h| {
-        all.split_inclusive('\n')
-            .map(|l| h.new_string(l.to_string()))
-            .collect()
-    }))
-}
-
-/// `IO#close`: drop the underlying file (idempotent). A no-op for the standard
-/// streams (MRI lets you close them, but we keep the process stdio intact).
-pub fn io_close(v: &Value) -> Result<(), String> {
-    let id = io_id(v).ok_or("not an IO")?;
-    with_host(|h| {
-        if let Some(IoCell::File { file, .. }) = h.io_handles.get_mut(id as usize) {
-            *file = None;
-        }
-    });
-    Ok(())
-}
-
-/// `IO#flush`: flush the underlying stream. Returns unit; the caller returns the
-/// IO object (MRI's `flush` returns `self`).
-pub fn io_flush(v: &Value) -> Result<(), String> {
-    use std::io::Write;
-    let id = io_id(v).ok_or("not an IO")?;
-    with_host(|h| match h.io_handles.get_mut(id as usize) {
-        Some(IoCell::Stdout) => std::io::stdout().flush().map_err(|e| e.to_string()),
-        Some(IoCell::Stderr) => std::io::stderr().flush().map_err(|e| e.to_string()),
-        Some(IoCell::File { file: Some(f), .. }) => f.flush().map_err(|e| e.to_string()),
-        _ => Ok(()),
-    })
-}
-
-// ---- TCP sockets (std::net) ----------------------------------------------
-//
-// `TCPServer`/`TCPSocket` reuse the `IoHandle`/`io_handles` side table: a socket
-// value is an `RObj::IoHandle` pointing at an `IoCell::TcpListener`/`TcpStream`.
-// Every blocking syscall (`accept`, `read`, `write`) is issued on a `try_clone`d
-// handle *after* the host `RefCell` borrow is released, so a blocked socket op
-// never holds the host lock (a client on another thread has its own thread-local
-// host, but never blocking under the borrow keeps the single-thread invariant).
-
 /// Register an owned `IoCell` in the host side table, returning a fresh
 /// `IoHandle` value pointing at it.
-fn io_alloc_cell(cell: IoCell) -> Value {
+pub fn io_alloc_cell(cell: IoCell) -> Value {
     with_host(|h| {
         let id = h.io_handles.len() as u32;
         h.io_handles.push(cell);
         h.alloc(RObj::IoHandle { id })
     })
-}
-
-/// A `try_clone`d `TcpStream` for the handle `id` (so the caller can block on a
-/// read/write without holding the host borrow). Errors if closed or not a stream.
-fn tcp_stream_clone(id: u32) -> Result<std::net::TcpStream, String> {
-    with_host(|h| match h.io_handles.get(id as usize) {
-        Some(IoCell::TcpStream {
-            stream: Some(s), ..
-        }) => s.try_clone().map_err(|e| e.to_string()),
-        Some(IoCell::TcpStream { stream: None, .. }) => Err("closed stream".to_string()),
-        _ => Err("not a TCPSocket".to_string()),
-    })
-}
-
-/// Bytes currently buffered in the read-ahead buffer of a `TcpStream` handle.
-fn tcp_rbuf_len(id: u32) -> Result<usize, String> {
-    with_host(|h| match h.io_handles.get(id as usize) {
-        Some(IoCell::TcpStream { rbuf, .. }) => Ok(rbuf.len()),
-        _ => Err("not a TCPSocket".to_string()),
-    })
-}
-
-/// Pop up to `max` bytes off the front of the read-ahead buffer.
-fn tcp_rbuf_take(id: u32, max: usize) -> Vec<u8> {
-    with_host(|h| match h.io_handles.get_mut(id as usize) {
-        Some(IoCell::TcpStream { rbuf, .. }) => {
-            let n = max.min(rbuf.len());
-            rbuf.drain(..n).collect()
-        }
-        _ => Vec::new(),
-    })
-}
-
-/// Read one 4 KiB chunk from the socket into its read-ahead buffer (blocking).
-/// Returns the number of bytes read (0 = EOF). The blocking `read` runs on a
-/// cloned handle with the host borrow released.
-fn tcp_fill(id: u32) -> Result<usize, String> {
-    use std::io::Read;
-    let stream = tcp_stream_clone(id)?;
-    let mut buf = [0u8; 4096];
-    let n = (&stream).read(&mut buf).map_err(|e| e.to_string())?;
-    with_host(|h| {
-        if let Some(IoCell::TcpStream { rbuf, .. }) = h.io_handles.get_mut(id as usize) {
-            rbuf.extend(&buf[..n]);
-        }
-    });
-    Ok(n)
-}
-
-fn tcp_new_string(bytes: &[u8]) -> Value {
-    with_host(|h| h.new_string(String::from_utf8_lossy(bytes).into_owned()))
-}
-
-/// `TCPServer.new([host,] port)`: bind + listen. `host` defaults to all
-/// interfaces; `port` 0 lets the OS assign an ephemeral port (read back with
-/// `#addr`).
-pub fn tcp_listen(host: &str, port: u16) -> Result<Value, String> {
-    let listener = std::net::TcpListener::bind((host, port)).map_err(|e| e.to_string())?;
-    let local = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_default();
-    Ok(io_alloc_cell(IoCell::TcpListener {
-        listener: Some(listener),
-        local,
-    }))
-}
-
-/// `TCPServer#accept`: block for the next connection, returning a connected
-/// `TCPSocket`. The blocking `accept` runs on a cloned listener with the host
-/// borrow released.
-pub fn tcp_accept(v: &Value) -> Result<Value, String> {
-    let id = io_id(v).ok_or("not a socket")?;
-    let listener = with_host(|h| match h.io_handles.get(id as usize) {
-        Some(IoCell::TcpListener {
-            listener: Some(l), ..
-        }) => l.try_clone().map_err(|e| e.to_string()),
-        Some(IoCell::TcpListener { listener: None, .. }) => Err("closed stream".to_string()),
-        _ => Err("not a TCPServer".to_string()),
-    })?;
-    let (stream, peer) = listener.accept().map_err(|e| e.to_string())?;
-    Ok(io_alloc_cell(IoCell::TcpStream {
-        stream: Some(stream),
-        peer: peer.to_string(),
-        rbuf: std::collections::VecDeque::new(),
-    }))
-}
-
-/// `TCPSocket.new(host, port)`: connect to a remote endpoint (blocking).
-pub fn tcp_connect(host: &str, port: u16) -> Result<Value, String> {
-    let stream = std::net::TcpStream::connect((host, port)).map_err(|e| e.to_string())?;
-    let peer = stream
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_default();
-    Ok(io_alloc_cell(IoCell::TcpStream {
-        stream: Some(stream),
-        peer,
-        rbuf: std::collections::VecDeque::new(),
-    }))
-}
-
-/// `TCPSocket#write`/`#<<`/`#print`: write all of `s`, returning the byte count.
-pub fn tcp_write(v: &Value, s: &str) -> Result<usize, String> {
-    use std::io::Write;
-    let id = io_id(v).ok_or("not a socket")?;
-    let stream = tcp_stream_clone(id)?;
-    (&stream)
-        .write_all(s.as_bytes())
-        .map_err(|e| e.to_string())?;
-    Ok(s.len())
-}
-
-/// `TCPSocket#gets`: read one line up to and including `\n` (or EOF). Returns nil
-/// at EOF with an empty buffer. Buffered via the handle's read-ahead buffer.
-pub fn tcp_gets(v: &Value) -> Result<Value, String> {
-    let id = io_id(v).ok_or("not a socket")?;
-    loop {
-        let line = with_host(|h| match h.io_handles.get_mut(id as usize) {
-            Some(IoCell::TcpStream { rbuf, .. }) => Ok(rbuf
-                .iter()
-                .position(|&b| b == b'\n')
-                .map(|pos| rbuf.drain(..=pos).collect::<Vec<u8>>())),
-            _ => Err("not a TCPSocket".to_string()),
-        })?;
-        if let Some(bytes) = line {
-            return Ok(tcp_new_string(&bytes));
-        }
-        if tcp_fill(id)? == 0 {
-            // EOF: return whatever remains (no trailing newline), else nil.
-            let rest = tcp_rbuf_take(id, usize::MAX);
-            return Ok(if rest.is_empty() {
-                Value::Undef
-            } else {
-                tcp_new_string(&rest)
-            });
-        }
-    }
-}
-
-/// `TCPSocket#read(n)`: read exactly `n` bytes, blocking until `n` are available
-/// or EOF. `n == None` reads everything until EOF. Returns nil when `n > 0` and
-/// the stream is already at EOF (matching MRI).
-pub fn tcp_read(v: &Value, n: Option<usize>) -> Result<Value, String> {
-    let id = io_id(v).ok_or("not a socket")?;
-    match n {
-        Some(n) => {
-            while tcp_rbuf_len(id)? < n {
-                if tcp_fill(id)? == 0 {
-                    break;
-                }
-            }
-            let bytes = tcp_rbuf_take(id, n);
-            if bytes.is_empty() && n > 0 {
-                return Ok(Value::Undef);
-            }
-            Ok(tcp_new_string(&bytes))
-        }
-        None => {
-            while tcp_fill(id)? != 0 {}
-            let bytes = tcp_rbuf_take(id, usize::MAX);
-            Ok(tcp_new_string(&bytes))
-        }
-    }
-}
-
-/// `TCPSocket#readpartial(n)`: return between 1 and `n` bytes, blocking only if
-/// the buffer is empty. `Ok(None)` signals EOF (the caller raises `EOFError`).
-pub fn tcp_readpartial(v: &Value, n: usize) -> Result<Option<Value>, String> {
-    let id = io_id(v).ok_or("not a socket")?;
-    if tcp_rbuf_len(id)? == 0 && tcp_fill(id)? == 0 {
-        return Ok(None);
-    }
-    Ok(Some(tcp_new_string(&tcp_rbuf_take(id, n))))
-}
-
-/// `TCPSocket#read_nonblock(n)` (best-effort): return immediately with up to `n`
-/// buffered/available bytes. `Ok(None)` = EOF; `Err("__EAGAIN__")` = no data
-/// ready (the caller raises `IO::EAGAINWaitReadable`). The `O_NONBLOCK` flag is
-/// set on the shared open file description for the duration of the one read and
-/// then cleared — best-effort, not a full non-blocking IO model.
-pub fn tcp_read_nonblock(v: &Value, n: usize) -> Result<Option<Value>, String> {
-    use std::io::Read;
-    let id = io_id(v).ok_or("not a socket")?;
-    if tcp_rbuf_len(id)? > 0 {
-        return Ok(Some(tcp_new_string(&tcp_rbuf_take(id, n))));
-    }
-    let stream = tcp_stream_clone(id)?;
-    stream.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; n.max(1)];
-    let res = (&stream).read(&mut buf);
-    let _ = stream.set_nonblocking(false);
-    match res {
-        Ok(0) => Ok(None),
-        Ok(k) => Ok(Some(tcp_new_string(&buf[..k]))),
-        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Err("__EAGAIN__".to_string()),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-/// The `[family, port, host, ip]` address array for a socket, matching MRI's
-/// `TCPServer#addr` / `TCPSocket#addr` / `#peeraddr` shape (no reverse DNS: the
-/// host field carries the numeric IP).
-pub fn tcp_addr(v: &Value, peer: bool) -> Result<Value, String> {
-    let id = io_id(v).ok_or("not a socket")?;
-    let addr: std::net::SocketAddr = with_host(|h| match h.io_handles.get(id as usize) {
-        Some(IoCell::TcpListener {
-            listener: Some(l), ..
-        }) if !peer => l.local_addr().map_err(|e| e.to_string()),
-        Some(IoCell::TcpStream {
-            stream: Some(s), ..
-        }) => {
-            if peer {
-                s.peer_addr().map_err(|e| e.to_string())
-            } else {
-                s.local_addr().map_err(|e| e.to_string())
-            }
-        }
-        Some(IoCell::TcpListener { listener: None, .. })
-        | Some(IoCell::TcpStream { stream: None, .. }) => Err("closed stream".to_string()),
-        _ => Err("not a socket".to_string()),
-    })?;
-    let fam = if addr.is_ipv6() {
-        "AF_INET6"
-    } else {
-        "AF_INET"
-    };
-    let ip = addr.ip().to_string();
-    Ok(with_host(|h| {
-        let items = vec![
-            h.new_string(fam.to_string()),
-            Value::Int(addr.port() as i64),
-            h.new_string(ip.clone()),
-            h.new_string(ip),
-        ];
-        h.new_array(items)
-    }))
-}
-
-/// `TCPServer#close` / `TCPSocket#close`: drop the underlying handle (idempotent).
-pub fn tcp_close(v: &Value) -> Result<(), String> {
-    let id = io_id(v).ok_or("not a socket")?;
-    with_host(|h| match h.io_handles.get_mut(id as usize) {
-        Some(IoCell::TcpListener { listener, .. }) => *listener = None,
-        Some(IoCell::TcpStream { stream, .. }) => *stream = None,
-        _ => {}
-    });
-    Ok(())
-}
-
-/// `#closed?` for either socket kind.
-pub fn tcp_closed(v: &Value) -> bool {
-    match io_id(v) {
-        Some(id) => with_host(|h| {
-            matches!(
-                h.io_handles.get(id as usize),
-                Some(IoCell::TcpListener { listener: None, .. })
-                    | Some(IoCell::TcpStream { stream: None, .. })
-            )
-        }),
-        None => false,
-    }
 }
 
 thread_local! {
@@ -15808,6 +15371,9 @@ pub fn call_proc_self_ctx(
     // hole at the same 2000 activations the method guard uses, an order of
     // magnitude below where the native stack actually gives out.
     let _depth = ProcDepth::enter()?;
+    if crate::thread::poll_interrupts()? {
+        return Ok(Value::Undef);
+    }
     let (template, scope, kind, is_lambda, home) = match with_host(|h| h.obj(proc_val).cloned()) {
         Some(RObj::Proc {
             template,

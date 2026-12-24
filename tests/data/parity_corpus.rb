@@ -9228,3 +9228,33 @@ class Dh < Hash; def initialize = super { |h, k| h[k] = k.to_s * 2 }; end
 t { d = Dh.new; d[:q]; d }
 class Da < Hash; def initialize(x) = super(x); end; t { Da.new(7)[:zz] }
 t { Ls.new([3, 4]).select { true }.class }; t { Ls.new([1]).frozen? }; t { Ls.new([1, 2]).each_slice(1).to_a }
+#==#
+require 'tmpdir'
+Dir.mktmpdir { |d| f = d + "/a"; File.write(f, "l1\nl2\n\nl4"); File.open(f) { |io| p io.gets, io.lineno, io.gets(nil, 4), io.pos, io.eof?, io.read, io.eof?, io.read(1), io.gets }; p File.stat(f).size, File.stat(f).file?, File.stat(d).directory?, File.read(f, 3, 2) }
+#==#
+require 'tmpdir'
+Dir.mktmpdir { |d| f = d + "/a"; File.open(f, "w+") { |io| io << "a" << 1; io.puts [1, [2]]; io.printf("%03d", 5); io.rewind; p io.read }; File.symlink(f, d + "/l"); p File.symlink?(d + "/l"), File.lstat(d + "/l").ftype, File.readlink(d + "/l") == f; begin; File.open(f) { |io| io.write "x" }; rescue IOError => e; p e.message; end; File.open(f) { |io| p io.each_line.with_index.map { |l, i| [i, l, io.lineno] } } }
+#==#
+require 'tmpdir'
+Dir.mktmpdir { |d| File.write(d + "/a.txt", ""); Dir.mkdir(d + "/s"); p Dir.glob("*.txt", base: d), Dir.children(d).sort; x = Dir.new(d); p x.each.to_a.sort, x.children.sort; begin; Dir.rmdir(d); rescue SystemCallError => e; p e.class, e.message.sub(d, "D"); end; begin; Dir.mkdir(d); rescue SystemCallError => e; p e.message.sub(d, "D"); end }
+#==#
+r, w = IO.pipe; begin; r.read_nonblock(5); rescue IO::WaitReadable => e; p e.class, e.message; end; p r.read_nonblock(5, exception: false), IO.select([r], nil, nil, 0); w << "hi"; w.close; p IO.select([r], nil, nil, 1)[0] == [r], r.readpartial(10), r.read, r.closed?, w.closed?
+#==#
+pid = fork { exit 3 }; Process.wait(pid); p $?.exitstatus, $?.pid == pid; pid = spawn("exit 4"); p Process.wait2(pid)[1].exitstatus; p IO.popen("cat", "r+") { |io| io << "x"; io.close_write; io.read }, `printf a; exit 2`, $?.success?; p Process.detach(spawn("exit 6")).value.exitstatus
+#==#
+got = []; old = trap("USR1") { |n| got << n }; Process.kill(:USR1, Process.pid); sleep 0.05; p old, got == [Signal.list["USR1"]], trap("USR1", "DEFAULT").class; begin; trap("KILL") {}; rescue SystemCallError => e; p e.message; end; p Signal.signame(15); begin; Process.kill(:TERM, Process.pid); sleep 1; rescue SignalException => e; p e.class, e.message; end
+#==#
+require 'timeout'
+begin; Timeout.timeout(0.05) { sleep 5 }; rescue Timeout::Error => e; p e.class, e.message; end; p Timeout.timeout(1) { 7 }; begin; Timeout.timeout(0.05, ArgumentError, "late") { loop { sleep 0.01 } }; rescue ArgumentError => e; p e.message; end; e = []; begin; Timeout.timeout(0.05) { begin; sleep; ensure; e << 1; end }; rescue Timeout::Error; p e; end
+#==#
+t = Thread.new { begin; sleep; ensure; $ens = 1; end }; Thread.pass until t.status == "sleep"; t.kill; t.join; p $ens, t.status, t.alive?; t = Thread.new { begin; sleep; rescue => e; e.message; end }; Thread.pass until t.status == "sleep"; t.raise("inj"); p t.value; t = Thread.new { Thread.stop; :woke }; Thread.pass until t.stop?; t.run; p t.value, Thread.new(1, 2) { |a, b| a + b }.value, Thread.list.size
+#==#
+q = Queue.new; p q.pop(timeout: 0.01); begin; q.pop(true); rescue ThreadError => e; p e.message; end; q << 1; q.close; p q.pop, q.pop, q.closed?; begin; q << 2; rescue ClosedQueueError => e; p e.message; end; s = SizedQueue.new(1); t = Thread.new { 3.times { |i| s << i } }; p 3.times.map { s.pop }, s.max; m = Mutex.new; m.lock; begin; m.lock; rescue ThreadError => e; p e.message; end; begin; Mutex.new.unlock; rescue ThreadError => e; p e.message; end
+#==#
+require 'monitor'
+class Buf; include MonitorMixin; def initialize; super(); @c = new_cond; @i = []; end; def put(x) = synchronize { @i << x; @c.signal }; def take = synchronize { @c.wait_while { @i.empty? }; @i.shift }; end; b = Buf.new; t = Thread.new { 2.times.map { b.take } }; b.put 1; b.put 2; p t.value
+#==#
+require 'open3'
+p Open3.capture3("cat; echo e >&2; exit 3", stdin_data: "hi").then { |o, e, s| [o, e, s.exitstatus] }; p Open3.capture2e("echo a; echo b >&2")[0]; p Open3.pipeline_r("printf 'b\na\n'", "sort") { |o, _| o.read }; begin; Open3.capture2("nonexistent_zz"); rescue Errno::ENOENT => e; p e.message; end
+#==#
+g = Enumerator.new { |y| puts "a"; y << 1; puts "b"; y << 2; :r }; g.map { |x| puts "m#{x}" }; g.with_index.map { |x, i| puts "m#{x}#{i}" }; p g.with_index(1) { |x, i| puts "w#{i}" }; g.select { |x| puts "s#{x}" }; module Process; def self.zz = euid; end; p Process.zz == Process.euid, "#{$$}" == Process.pid.to_s
