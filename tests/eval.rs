@@ -9527,7 +9527,7 @@ fn lazy_keeps_its_lazy_stages_lazy() {
     );
     eq(
         "(1..10).lazy.each_with_index",
-        "#<Enumerator::Lazy: #<Enumerator::Lazy: 1..10>:each_with_index>",
+        "#<Enumerator::Lazy: #<Enumerator::Lazy: 1..10>:each_with_index(0)>",
     );
 }
 
