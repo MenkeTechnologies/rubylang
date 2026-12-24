@@ -9508,3 +9508,45 @@ begin; raise "x"; rescue FooBarError; p 1; end rescue p $!.class, $!.message
 p defined?(FooBarError), defined?(RuntimeError), defined?(Math::DomainError), defined?(Math::NopeError)
 class MyE < JSON::JSONError; end; begin; raise MyE, "m"; rescue JSON::JSONError => e; p e.message; end
 FooBarError rescue p $!.message
+#==#
+class A; N = %i[a b].freeze; attr_accessor(*N); attr_reader(*N.map { |n| "#{n}x" }); private; attr_reader(*%i[p q]); attr_reader :r; public; attr_writer(*[:z]); private attr_accessor(*[:s]); private attr_reader(:u); $r = attr_accessor :k, "l"; def go = [p, q, r, s, u]; class << self; attr_accessor(*N); end; end
+x = A.new; x.a = 1; p x.a, x.b, x.ax, x.go, $r, (x.z = 2); A.a = 5; p A.a; %i[p q r s u].each { |m| begin; x.public_send(m); rescue NoMethodError => e; puts e.message.sub(/of A.*/, "of A"); end }; p A.instance_methods(false).sort
+#==#
+require 'json'
+def t(s, **o) = puts("#{s.inspect[0, 60]} #{o.keys} => #{JSON.parse(s, **o).inspect}") rescue puts("#{s.inspect[0, 60]} #{o.keys} !! #{$!.class}: #{$!.message} #{[$!.line, $!.column] if $!.respond_to?(:line)}")
+['', ' ', '{', '[', '[1', '[1,', '[1 2]', '[,]', '[1,]', '{"a"', '{"a":', '{"a":1', '{"a":1,', '{"a":1,}', '{"a" 1}', '{a:1}', '{1:1}', '{"a":}', '"abc', '"a\\', '"\\x"', '"\\u12"', '"\\u12', '"\\ud83d\\ude00"', '"\\ud83d"', '"\\ud83dx"', '"\\ude00"', "\"a\nb\"", "\"a\tb\"", '01', '-', '-a', '1.', '1.e3', '.5', '1e', '1e+', '-0', '-0.0', '1E3', '1.5e-3', '+1', 'nul', 'nullx', 'truee', 'tru', 'fals', 'NaN', 'Infinity', '-Infinity', '[NaN]', '[-Infinity]', 'nope', 'abcdefghijklmnopqrstuvwxyzabcdefghijklmnop', '[1] x', '[1]]', '1 2', '{} {}', "[1,\n 2,\n x]", "// c\n[1]", "/* a */ [1, /* b */ 2] // z", '/* a', '/', '[1]/', "[1, // x\n2]", "\xEF\xBB\xBF[1]", '{"a":1 "b":2}', '{"a":1,"b"}', "'a'", '[1}', '{"a":1]', "é", "[é]", '1.0E+2', '123456789012345678901234567890', '1.23456789012345678901234567890', '1e400', '-1e400', '[[[[1]]]]', '"\\/\\b\\f\\r"', "\0", "[1,\0]", '"a" "b"', '[tru]', '["a]'].each { t(_1) }
+t('[NaN,-Infinity,Infinity]', allow_nan: true); t('[1,]', allow_trailing_comma: true); t('{"a":1,}', allow_trailing_comma: true); t('[[[1]]]', max_nesting: 2); t('[' * 101 + ']' * 101); t('[' * 101 + ']' * 101, max_nesting: false); t('{"a":{"b":[1.5]}}', symbolize_names: true); t('{"a":["x"]}', freeze: true); t("\"a\nb\"", allow_control_characters: true); t('"\\x"', allow_invalid_escape: true); t('{"a":1,"a":2}', allow_duplicate_key: false); t('{"a":1,"a":2}', allow_duplicate_key: true); t('[1,{"a":"b"}]', on_load: ->(x) { x.is_a?(Integer) ? x + 1 : x }); t('[1,[2]]', array_class: Class.new(Array)); t('{"a":1}', bogus: 1)
+a = JSON.parse('{"a":["x"]}', freeze: true); p a.frozen?, a["a"].frozen?, a["a"][0].frozen?, JSON.parse('{"a":1}').keys[0].frozen?
+[nil, 1, :a, [], "\xff", "[\"\xff\"]", "[1]".encode("UTF-16LE"), "[\"\xe9\"]".dup.force_encoding("ISO-8859-1"), "[\"a\"]".b].each { |x| begin; r = JSON.parse(x); p r, (r[0].encoding if r.is_a?(Array) && r[0].is_a?(String)); rescue Exception => e; puts "#{e.class}: #{e.message}"; end }
+#==#
+require 'json'
+require 'stringio'
+def t(l = nil); r = yield; puts "#{l} #{r.inspect}"; rescue Exception => e; puts "#{l} #{e.class}: #{e.message}"; end
+t(1) { [1e20, 1e16, 1e15, 123456789.123, 1e-4, 1e-5, 1e-7, 1.5e300, -0.0, 0.1, 100.0, 1e17, 1.0e21, 5e-324].to_json }
+t(2) { JSON.generate([Float::INFINITY]) }; t(3) { JSON.generate([-Float::INFINITY, Float::NAN], allow_nan: true) }
+t(4) { JSON.generate("é\u{1f600}\u2028", ascii_only: true) }; t(5) { JSON.generate("/\u2029", script_safe: true) }; t(6) { JSON.generate("\xff") }; t(7) { JSON.generate("a".encode("UTF-16LE")) }; t(8) { JSON.generate("\xe9".dup.force_encoding("ISO-8859-1")) }
+t(9) { a = []; a << a; JSON.generate(a) }; t(10) { x = 1; 101.times { x = [x] }; JSON.generate(x) }; t(11) { x = 1; 101.times { x = [x] }; JSON.generate(x, max_nesting: 0).size }; t(12) { JSON.generate([[1]], max_nesting: 1) }
+t(13) { JSON.generate([1, {"a" => [], b: {}}], indent: "\t", array_nl: "\n") }; t(14) { JSON.generate({a: 1, b: [1, 2]}, space_before: " ", space: "  ") }; t(15) { JSON.generate({a: 1}, indent: "  ") }
+t(16) { JSON.generate(Object, strict: true) }; t(17) { JSON.generate(:a, strict: true) }; t(18) { JSON.generate({1 => Time}, strict: true) }
+class Money; def initialize(n) = @n = n; def to_h = {n: @n}; def to_s = "$#{@n}"; end
+class Pt; def initialize(a) = @a = a; def to_json(*a) = {pt: @a}.to_json(*a); end
+class St; def to_json(state = nil) = "[#{state.class},#{state&.depth.inspect},#{state&.indent.inspect}]"; end
+class Bad; def to_json(*) = 5; end
+t(19) { JSON.generate([Money.new(3), {Money.new(4) => 1}]) }; t(20) { JSON.pretty_generate([[Pt.new([1, Pt.new(2)])]]) }; t(21) { JSON.generate([St.new]) + St.new.to_json + JSON.pretty_generate({a: [St.new]}) + JSON.dump(St.new) }; t(22) { JSON.generate(Bad.new) }
+t(23) { io = StringIO.new; r = JSON.dump({a: 1}, io); [r.equal?(io), io.string] }; t(24) { JSON.dump([[1]], 1) }; t(25) { JSON.dump(Float::NAN) }; t(26) { JSON.dump(nil) }; t(27) { JSON.dump({a: 1}, indent: "  ") }
+t(28) { class H3 < Hash; end; class A3 < Array; end; class S3 < String; end; JSON.generate([H3[a: 1], A3[1], S3.new("x")]) }
+t(29) { JSON::Coder.new { |o| o.to_h }.dump([Money.new(1), :b]) }; t(30) { JSON::Coder.new.dump(Object.new) }; t(31) { JSON::Coder.new(symbolize_names: true).load('{"a":1}') }
+t(32) { JSON.load('{"a":[1,2]}', ->(x) { p x }) }; t(33) { [JSON.load(""), JSON.load(StringIO.new("[1]")), JSON.load("[NaN]")] }; t(34) { [JSON["[1]"], JSON[[1]], JSON('{"a":2}'), JSON([3])] }
+t(35) { class Cr; attr_reader :v; def initialize(v) = @v = v; def self.json_create(h) = new(h["v"]); def to_json(*a) = {JSON.create_id => self.class.name, "v" => @v}.to_json(*a); end; s = JSON.generate(Cr.new(3)); [s, JSON.parse(s), JSON.parse(s, create_additions: true).v, JSON.unsafe_load(s).v] }
+t(36) { JSON.pretty_generate({a: 1, b: [1, {c: 2}]}, indent: "    ") }; t(37) { {a: 1}.to_json(indent: "  ", object_nl: "\n") }; t(38) { s = JSON::State.new(indent: "  ", array_nl: "\n"); [s.generate([1]), s.indent, s.max_nesting, s.allow_nan?, s.to_h] }
+t(39) { [1.to_json, nil.to_json, "a".to_json, :a.to_json, (1..2).to_json, Object.to_json, 1r.to_json, 2i.to_json, (2**70).to_json, 1.5.to_json, true.to_json, {nil => 1}.to_json] }
+t(40) { begin; JSON.generate({a: [Float::NAN]}); rescue JSON::GeneratorError => e; [e.message, e.invalid_object.to_s, e.detailed_message]; end }
+t(41) { JSON.pretty_generate({"a" => {}, "b" => [], "c" => [[]], "d" => nil}) }; t(42) { JSON.parse!('[NaN]') }; t(43) { require "tmpdir"; Dir.mktmpdir { |d| File.write(d + "/j.json", %q({"z":1})); JSON.load_file(d + "/j.json", symbolize_names: true) } }
+t(44) { JSON::NestingError.superclass }; t(45) { JSON::VERSION.class }; t(46) { JSON.generate(JSON::Fragment.new('{"x":1}')) }; t(47) { class Hx; def to_hash = {q: 1}; end; JSON.generate([1], Hx.new) }; t(48) { JSON.generate([1], nil) }; t(49) { JSON.generate({a: nil, "b" => true}.freeze) }; t(50) { "\x7f\x1f\e".to_json }
+t(51) { class Integer; def to_json(*) = "I"; end; [JSON.generate([1]), 1.to_json] }; t(52) { class Sx < Struct.new(:a); def to_json(*a) = to_h.to_json(*a); end; JSON.generate([Sx.new(1)]) }; t(53) { o = Object.new; def o.to_json(*) = '"sing"'; JSON.generate([o]) }; t(54) { [Pt.new(1)].to_json }; t(55) { JSON.generate(1 => {2 => 3}) }; t(56) { require 'set'; JSON.generate(Set[1, 2]) }; t(57) { require 'date'; JSON.generate([Date.new(2020, 1, 2)]) }
+#==#
+require 'json'
+puts [1e6,1e7,1e8,1e9,1e10,1.5e7,1.5e8,1.5e9,12345678.0,123456780.0,1234567800.0,12345678000000000.0,1.2e15,1.2e16,1.234567e14,9007199254740993.0,1e14,1e-1,1e-6,1e-7,1e-8,1e-9,1.5e-7,1.5e-8,1.23456e-5,1.23456e-9,0.001234,123.456,1.7976931348623157e308,2.5e-10,1.0e-3,3.14159265358979,1234567.891,-1.5e20,12e22,0.0].map(&:to_json)
+class T1; def t(s, **o) = p(JSON.parse(s, o)) rescue puts($!.message); end; x = T1.new
+x.t('[' * 101 + ']' * 101, symbolize_names: true); x.t('[' * 101 + ']' * 101, max_nesting: 100); x.t('"\ud83d\u0041"'); x.t('"\u00zz"'); x.t('"\ud83d\ud83d"'); x.t('{"a":[1,{"b":1,"b":2}]}', allow_duplicate_key: false); x.t('[1.5]', decimal_class: Float); x.t('"\q\u12"'); x.t("[1.5,\n\"\xff\"]"); x.t('{"a" :1 , "b": 2 }'); x.t('[1 /* c */ , 2]'); x.t('/ x'); x.t('// abc'); x.t("  "); x.t("\f1"); x.t('[-]'); x.t('[1.5.5]'); x.t('[1a]'); x.t('[--1]')
+p JSON::Parser.new('{"a":1}', symbolize_names: true).parse, JSON::Parser, JSON::State, JSON.state, JSON.generator, JSON.create_id

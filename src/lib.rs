@@ -24,6 +24,7 @@ pub mod file;
 pub mod host;
 pub mod intercepts;
 pub mod io;
+pub mod json;
 pub mod lexer;
 pub mod lsp;
 pub mod marshal;

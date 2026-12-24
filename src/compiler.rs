@@ -3305,7 +3305,7 @@ impl Compiler {
                     name: m,
                     args,
                     ..
-                } if matches!(m.as_str(), "attr_accessor" | "attr_reader" | "attr_writer") => {
+                } if names_attributes(m, args) => {
                     self.cur_line = stmt.line;
                     for a in args {
                         if let Some(field) = sym_name(a) {
@@ -3320,6 +3320,21 @@ impl Compiler {
                             }
                         }
                     }
+                }
+                // `attr_reader(*NAMES)`: the names are known at run time, and what
+                // it answers is what a bare `private` above applies to.
+                Expr::Call {
+                    recv: None,
+                    name: m,
+                    ..
+                } if is_attr_directive(m) && vis_mode != Visibility::Public => {
+                    let directive = Expr::Call {
+                        recv: None,
+                        name: vis_mode.word().into(),
+                        args: vec![Expr::Splat(Box::new(stmt.expr.clone()))],
+                        block: None,
+                    };
+                    init_body.push(directive.into());
                 }
                 // `define_method(:m) { … }` registers at runtime, but its
                 // visibility is a compile-time property of where it sits in the
@@ -3418,11 +3433,7 @@ impl Compiler {
                                 name: m,
                                 args,
                                 ..
-                            } if matches!(
-                                m.as_str(),
-                                "attr_accessor" | "attr_reader" | "attr_writer"
-                            ) =>
-                            {
+                            } if names_attributes(m, args) => {
                                 for a in args {
                                     if let Some(field) = sym_name(a) {
                                         if m != "attr_writer" {
@@ -4058,9 +4069,6 @@ fn hoisted_method_names(stmt: &Stmt) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    fn is_attr(m: &str) -> bool {
-        matches!(m, "attr_accessor" | "attr_reader" | "attr_writer")
-    }
     let mut inst = Vec::new();
     let mut sing = Vec::new();
     let mut def_of = |e: &Expr| {
@@ -4097,7 +4105,7 @@ fn hoisted_method_names(stmt: &Stmt) -> (Vec<String>, Vec<String>) {
             name: m,
             args,
             ..
-        } if is_attr(m) => attrs(m, args, &mut inst),
+        } if names_attributes(m, args) => attrs(m, args, &mut inst),
         Expr::SingletonClass { recv: None, body } => {
             for s in body {
                 match &s.expr {
@@ -4107,7 +4115,7 @@ fn hoisted_method_names(stmt: &Stmt) -> (Vec<String>, Vec<String>) {
                         name: m,
                         args,
                         ..
-                    } if is_attr(m) => attrs(m, args, &mut sing),
+                    } if names_attributes(m, args) => attrs(m, args, &mut sing),
                     _ => {}
                 }
             }
@@ -4115,6 +4123,16 @@ fn hoisted_method_names(stmt: &Stmt) -> (Vec<String>, Vec<String>) {
         _ => {}
     }
     (inst, sing)
+}
+
+fn is_attr_directive(m: &str) -> bool {
+    matches!(m, "attr_accessor" | "attr_reader" | "attr_writer")
+}
+
+/// Whether `m(args)` is an `attr_*` directive whose names are all written out,
+/// so the accessors can be compiled into the class.
+fn names_attributes(m: &str, args: &[Expr]) -> bool {
+    is_attr_directive(m) && args.iter().all(|a| sym_name(a).is_some())
 }
 
 fn sym_name(e: &Expr) -> Option<String> {

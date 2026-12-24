@@ -2277,22 +2277,12 @@ Honest limitations of this surface:
   factorial table for integral arguments in `1..23`, because Γ(n) has an exact
   double representation that `tgamma` is not required to land on.
   `Math.class` reports `Module`, as MRI does.
-- **`JSON` (dependency-free).** `require "json"` is a no-op; the module is always
-  available. `JSON.generate`/`JSON.dump` and `#to_json` (on any value — Array,
-  Hash, String, Symbol, Integer, Float, `true`/`false`/`nil`, Bignum, and a
-  generic quoted-`to_s` fallback for other objects) hand-encode over the host
-  value model, matching MRI byte-for-byte: symbol hash keys become string keys,
-  non-string keys stringify via `to_s`, `nil`→`null`, floats use `Float#to_s`,
-  and string escaping names only `" \ \b \t \n \f \r` with other C0 controls as
-  lowercase `\uXXXX` (DEL and non-ASCII pass through raw, `/` is not escaped).
-  `JSON.pretty_generate` uses 2-space indent. `JSON.parse`/`JSON.load` is a
-  hand-written recursive-descent decoder producing Hashes with string keys (or
-  symbol keys under `symbolize_names: true`), Integer/Bignum/Float numbers, and
-  arrays/scalars; malformed input raises `JSON::ParserError`, catchable by bare
-  `rescue`, by `rescue => e`, and by naming the constant
-  (`rescue JSON::ParserError => e`). `Rational`/`Complex`/`Time` encode as their quoted
-  `to_s` (MRI's default `Object#to_json`), so those are excluded from the exact
-  parity corpus.
+- **`JSON`.** Ruby's own `json/common` over a native generator and parser
+  (`src/json.rs`) that port the gem's C ones: nested `to_json` with the State
+  carrying the layout and depth, the gem's options, and the `ParserError` texts
+  with line and column. `generate` does not warn about, or under
+  `allow_duplicate_key: false` refuse, keys that become equal as Strings. A program that names `JSON` without
+  requiring it gets the library too, where MRI raises `NameError`.
 - **`ERB` (dependency-free templating).** `require "erb"` is a no-op; the class is
   always available. `ERB.new(template, trim_mode:)` compiles the template with a
   port of MRI's `ERB::Compiler` (`src/erb.rs`, from erb 6.0.7's `compiler.rb`):
@@ -2729,7 +2719,7 @@ Not modeled / boundaries:
   closures. A required method whose body uses a block or `begin`/`rescue` now
   dispatches to its own body, not a same-id body from another file.
 - **Builtin libraries stay no-ops.** `require` of a known standard-library name
-  the runtime provides natively or ignores (`set`, `json`, `date`, `time`,
+  the runtime provides natively or ignores (`set`, `date`, `time`,
   `securerandom`, and a fixed list of common stdlib names) returns `true`
   without a file search, so those names never map to a `.rb` on disk.
 - **Bundled pure-Ruby stdlib.** These are real

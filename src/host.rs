@@ -8830,18 +8830,19 @@ impl RubyHost {
                     .filter(|k| !self.is_extended_singleton(id, k));
                 take(Box::new(own), &mut out);
             }
-            // Attribute accessors registered through a metaclass
-            // (`class << obj; attr_accessor :q; end`) live in the attribute
-            // registry, not in a method table; a class's own metaclass also
-            // owns its class methods.
+            // Accessors defined at run time (`attr_reader(*names)`) live in the
+            // attribute registry, not in a method table.
+            let attrs = self.attr_accessors.get(n).into_iter().flatten();
+            let accessors = attrs.flat_map(|(field, (r, w))| {
+                let reader = r.then(|| field.clone());
+                let writer = w.then(|| format!("{field}="));
+                reader.into_iter().chain(writer)
+            });
+            let accessors: Vec<String> = accessors.collect();
+            take(Box::new(accessors.iter()), &mut out);
+            // A class's own metaclass owns its class methods.
             if n.starts_with("#<Class:") {
-                let attrs = self.attr_accessors.get(n).into_iter().flatten();
-                let accessors = attrs.flat_map(|(field, (r, w))| {
-                    let reader = r.then(|| field.clone());
-                    let writer = w.then(|| format!("{field}="));
-                    reader.into_iter().chain(writer)
-                });
-                let mut owned: Vec<String> = accessors.collect();
+                let mut owned: Vec<String> = Vec::new();
                 if let Some(attached) = n.strip_prefix("#<Class:").and_then(|s| s.strip_suffix('>'))
                 {
                     if let Some(def) = self.classes.get(attached) {
