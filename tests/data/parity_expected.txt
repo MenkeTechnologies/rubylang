@@ -8340,3 +8340,110 @@ NoMethodError: super: no superclass method 'foo' for an instance of A
 true
 ["xS1", "<S1>", true, false, [:foo, :zz]]
 ["#<T1:", true, false]
+#==#
+<#<A2:>
+[<#<A2:>, {a: uString}]
+#<B2: @b=<#<A2:>>
+[1, 9, 2]
+[2, 1, :b]
+NameError: undefined local variable or method 'helper' for main
+:h1
+:h2
+:in
+:in
+NameError: undefined local variable or method 'inner' for main
+NameError: undefined local variable or method 'nope' for main
+[2, 4]
+2
+2
+"o3"
+nil
+[:over, 2]
+[:obj, :obj, :obj]
+5
+5
+"UAB"
+"UAB!"
+1
+1
+NoMethodError: undefined method 'z2' for an instance of Bad
+[["Chi", []]]
+[2, "S#<s"]
+[]
+[:y]
+false
+#==#
+#<W:0x @x=A(1)>
+#<W:0x @x=[A(1), {k: A(2)}]>
+#<W:0x @x=#<W:0x @x=A(1)>>
+[#<W:0x @x=A(1)>]
+{a: #<W:0x @x=A(1)>}
+#<struct P a=A(1), b=[A(3)]>
+#<data D q=A(1)>
+#<data D q=[#<W:0x @x=A(1)>]>
+Set[A(1)]
+Set[[A(1)]]
+#<W:0x @x=[#<W:0x ...>, A(1)]>
+R1..R2
+#<OpenStruct a=A(1)>
+[S2!]
+#<W:0x @x=S2!>
+#<struct P a=S2!, b=2>
+"boom"
+[A(1)]
+#<W:0x @x=[A(1)]>
+#<H:0x @a=A(1)>
+#<Enumerator: [A(1)]:each>
+#<Enumerator::Lazy: [A(1)]>
+CN!
+[CN!]
+#<W:0x @x=CN!>
+#<struct P a=CN!, b=1>
+[#<W:0x @x=A(1)>]
+#<struct P a=A(1), b=nil>
+key not found: #<W:0x @x=A(1)>
+#==#
+[[1, A!], Ls, A!, 2, false]
+[{a: 1}, Hs]
+{1 => 2}
+"AB!"
+"\"ab\""
+"q"
+"abc"
+Array
+[0, 1]
+[1, 2]
+[1, 2]
+5
+Hs
+:z
+Array
+Ls
+Hash
+[1, 2]
+[1, 2]
+true
+true
+[1, 2]
+[1, 3]
+Array
+-1
+[1]
+true
+1
+"xby"
+String
+false
+["a", "b"]
+"za"
+String
+["aa", 1]
+[[1], 2, 2]
+[{"a" => 1}, 1, 1, 1]
+[3, Ss, #<Ss: {1}>, 1, 2]
+[Al[1, 2, 6], "al", 3]
+{q: "qq"}
+7
+Array
+false
+[[1], [2]]

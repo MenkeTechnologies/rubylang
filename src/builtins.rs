@@ -1296,30 +1296,37 @@ fn b_define_method_dyn(vm: &mut VM, _: u8) -> Value {
         if let Err(e) = fired {
             return abort(vm, e);
         }
-    } else if crate::host::is_main(&with_host(|h| h.current_self())) {
-        // A top-level `def` is a (private) method of Object.
-        if let Err(e) = fire_added_on("Object", &name) {
+    } else {
+        // Inside a method body `def` adds to the class that method belongs to;
+        // anywhere else it is a (private) method of Object.
+        let owner = with_host(|h| h.def_owner());
+        with_host(|h| h.define_stashed(owner.as_deref(), &name, &synth));
+        let main = crate::host::is_main(&with_host(|h| h.current_self()));
+        let added_to = owner.as_deref().or(main.then_some("Object"));
+        if let Some(Err(e)) = added_to.map(|c| fire_added_on(c, &name)) {
             return abort(vm, e);
         }
     }
     with_host(|h| h.new_symbol(&name))
 }
 
-/// `[hook, *names]`: the methods a class-body statement registered up front,
-/// announced on the running body's `self` at that statement's position. A
-/// hoisted hook method goes live here, before its own announcement fires (MRI
-/// calls `singleton_method_added(:singleton_method_added)`).
+/// `[hook, *names]`: a class-body statement whose methods were compiled into the
+/// ClassDef has been reached — define them, then fire `hook` for each on the
+/// running body's `self`. A hook method is itself defined before its own
+/// announcement fires (MRI calls
+/// `singleton_method_added(:singleton_method_added)`).
 fn b_method_hook(vm: &mut VM, argc: u8) -> Value {
     let vals = pop_n(vm, argc as usize);
     let hook = name_of(&vals[0]);
     let target = with_host(|h| h.current_self());
     let names: Vec<String> = vals[1..].iter().map(name_of).collect();
-    if hook == "singleton_method_added" {
-        if let Some(cls) = with_host(|h| h.classref_name(&target)) {
-            with_host(|h| names.iter().for_each(|n| h.activate_hoisted_hook(&cls, n)));
-        }
-    } else if let Some(cls) = with_host(|h| h.classref_name(&target)) {
-        with_host(|h| names.iter().for_each(|n| h.reassert_hoisted_def(&cls, n)));
+    if let Some(cls) = with_host(|h| h.classref_name(&target)) {
+        let singleton = hook.starts_with("singleton");
+        with_host(|h| h.install_body_defs(&cls, singleton, &names));
+    }
+    // The bare kinds `instance` / `singleton` define without announcing.
+    if !hook.ends_with("_added") {
+        return Value::Undef;
     }
     for n in &names {
         if let Err(e) = fire_method_hook(&target, &hook, n) {
@@ -1331,10 +1338,8 @@ fn b_method_hook(vm: &mut VM, argc: u8) -> Value {
 
 /// Fire `hook` (`method_added` / `singleton_method_added`) for the method
 /// `name` just defined on `target`, as `rb_method_added` / `rb_singleton_method_
-/// added` do. A class or module runs its class method `hook` (a hoisted one only
-/// once its class body has reached it — see `activate_hoisted_hook`). Any other
-/// object runs its singleton
-/// `singleton_method_added`. The builtin hooks are no-ops, so a hook nobody
+/// added` do. A class or module runs its class method `hook`, any other object
+/// its singleton `singleton_method_added`. The builtin hooks are no-ops, so a hook nobody
 /// defined does nothing.
 pub(crate) fn fire_method_hook(target: &Value, hook: &str, name: &str) -> Result<(), String> {
     let sym = with_host(|h| h.new_symbol(name));
@@ -2175,6 +2180,10 @@ fn method_object_or_name_error(recv: &Value, m: &str, unbound: bool) -> Result<(
         return Ok(());
     }
     if !unbound {
+        // A method an active refinement adds is part of the receiver here.
+        if with_host(|h| h.refinements_active() && h.find_refined_method(recv, m).is_some()) {
+            return Ok(());
+        }
         // A singleton `def obj.respond_to_missing?` is found first: MRI's
         // lookup starts at the singleton class.
         if let Some(def) = with_host(|h| h.find_singleton_method(recv, "respond_to_missing?")) {
@@ -2440,6 +2449,17 @@ pub(crate) fn dispatch_by_type(
         "Integer" | "Float" => dispatch_number(recv, name, args, block),
         "String" => dispatch_string(recv, name, args, block),
         "Array" => dispatch_array(recv, name, args, block),
+        // `rb_hash_merge` starts from `rb_hash_dup`, so the class is kept.
+        "Hash" if name == "merge" => {
+            let merged = dispatch_hash(recv, name, args, block)?;
+            with_host(|h| {
+                let cls = h.class_of(recv);
+                if cls != "Hash" {
+                    h.set_class_override(&merged, &cls);
+                }
+            });
+            Ok(merged)
+        }
         "Hash" => dispatch_hash(recv, name, args, block),
         "Range" => dispatch_range(recv, name, args, block),
         "Symbol" => dispatch_symbol(recv, name, args),
@@ -2917,8 +2937,8 @@ fn dispatch_resolved(
         // Argless `to_s` is the universal default; `to_s(base)` etc. fall through
         // to the per-class dispatch (e.g. `Integer#to_s(2)`).
         // `Array#to_s` and `Hash#to_s` ARE `inspect`, user elements included.
-        "to_s" if args.is_empty() && is_container(recv) && reaches_user_inspect(recv, 0) => {
-            return Ok(new_str(inspect_of(recv)?));
+        "to_s" if args.is_empty() && to_s_is_inspect(recv) => {
+            return Ok(new_str(inspect_default(recv)?));
         }
         // `String#to_s`/`to_str`: the receiver itself when its class is exactly
         // String, else a String with its bytes and encoding.
@@ -2973,8 +2993,6 @@ fn dispatch_resolved(
                 out
             }));
         }
-        // Through `inspect_of`, so an element with its own `inspect` renders
-        // with it: `[obj].inspect` printed `[#<A>]` where `p [obj]` got it right.
         "inspect" if native => return Ok(new_str(inspect_default(recv)?)),
         "inspect" => return Ok(new_str(inspect_of(recv)?)),
         "class" => {
@@ -4421,7 +4439,7 @@ fn process_clock_gettime(args: &[Value]) -> Result<Value, String> {
     })
 }
 
-fn dispatch_classref(
+pub(crate) fn dispatch_classref(
     cls: &str,
     name: &str,
     args: &[Value],
@@ -5777,44 +5795,9 @@ fn dispatch_classref(
                 // `Array.new(n[, val])` / `Hash.new(default)` — so
                 // `StringInquirer.new("prod")` actually holds "prod".
                 let obj = if has_init {
-                    with_host(|h| match root {
-                        "Array" => h.new_array(vec![]),
-                        "String" => h.new_string(String::new()),
-                        _ => h.new_hash(IndexMap::new()),
-                    })
+                    dispatch_classref(root, "new", &[], None)?
                 } else {
-                    match root {
-                        "String" => with_host(|h| {
-                            let s = args.first().and_then(|a| h.as_str(a)).unwrap_or_default();
-                            h.new_string(s)
-                        }),
-                        // `Array.new(array)` copies it, as `Array.new(n)` does not.
-                        "Array"
-                            if args.len() == 1 && with_host(|h| h.as_array(&args[0])).is_some() =>
-                        {
-                            with_host(|h| {
-                                let items = h.as_array(&args[0]).unwrap_or_default();
-                                h.new_array(items)
-                            })
-                        }
-                        "Array" => {
-                            let n =
-                                args.first().map(to_int).transpose()?.unwrap_or(0).max(0) as usize;
-                            let items: Vec<Value> = if let Some(bl) = &block {
-                                (0..n)
-                                    .map(|i| call_proc(bl, &[Value::Int(i as i64)]))
-                                    .collect::<Result<_, _>>()?
-                            } else {
-                                let fill = args.get(1).cloned().unwrap_or(Value::Undef);
-                                vec![fill; n]
-                            };
-                            with_host(|h| h.new_array(items))
-                        }
-                        _ => with_host(|h| {
-                            let default = args.first().cloned().unwrap_or(Value::Undef);
-                            h.new_hash_with_default(IndexMap::new(), default)
-                        }),
-                    }
+                    dispatch_classref(root, "new", args, block.clone())?
                 };
                 with_host(|h| h.set_class_override(&obj, cls));
                 if has_init {
@@ -6194,6 +6177,12 @@ fn dispatch_classref(
         // `Class === obj` and `obj.is_a?(Class)` — case/when matching.
         "===" => Ok(Value::Bool(with_host(|h| h.is_a(&args[0], cls)))),
         // `Hash[...]` / `Array[...]` constructors.
+        "[]" if with_host(|h| h.builtin_container_root(cls)).is_some_and(|r| r != cls) => {
+            let root = with_host(|h| h.builtin_container_root(cls)).unwrap_or("Array");
+            let obj = dispatch_classref(root, "[]", args, block)?;
+            with_host(|h| h.set_class_override(&obj, cls));
+            Ok(obj)
+        }
         "[]" if cls == "Hash" => {
             // `Hash[a_hash]` (one Hash arg) returns a copy of that hash. Rails'
             // routing mapper builds route defaults with `Hash[options.reject{…}]`
@@ -24556,7 +24545,7 @@ fn dispatch_hash_body(
                 match map.get(&k) {
                     Some(v) => out.push(v.clone()),
                     None if name == "fetch_values" && block.is_none() => {
-                        let ins = with_host(|h| h.inspect(a));
+                        let ins = inspect_of(a)?;
                         return Err(raise_exc_with(
                             "KeyError",
                             &format!("key not found: {ins}"),
@@ -24607,7 +24596,7 @@ fn dispatch_hash_body(
             } else if let Some(d) = args.get(1) {
                 Ok(d.clone())
             } else {
-                let ins = with_host(|h| h.inspect(&args[0]));
+                let ins = inspect_of(&args[0])?;
                 Err(raise_exc_with(
                     "KeyError",
                     &format!("key not found: {ins}"),
@@ -25086,7 +25075,10 @@ fn dispatch_hash_body(
             }
             Ok(with_host(|h| h.new_hash(out)))
         }
-        "to_h" => Ok(recv.clone()),
+        "to_h" => Ok(with_host(|h| match h.user_class(recv) {
+            Some(_) => h.as_plain_builtin(recv),
+            None => recv.clone(),
+        })),
         // `Hash#to_hash` — the implicit-conversion form, returns the hash itself.
         // activesupport's `with_indifferent_access` calls it on the source hash.
         "to_hash" => Ok(recv.clone()),
@@ -34882,22 +34874,6 @@ fn remap_array_delegate(
     })
 }
 
-/// The inspect string of a value — a user object's own `inspect` if it defines
-/// one, otherwise the host's default, and recursively for the containers that
-/// can hold one.
-///
-/// The host cannot do this itself. Rendering runs inside a `with_host` borrow,
-/// and calling back into a user method needs that same borrow, so `p obj`
-/// printed the host's `#<A>` for every object however the class defined
-/// `inspect` — at the top level and at any depth inside an Array or Hash. This
-/// is the `inspect` twin of [`display`], which already resolves a user `to_s`
-/// the same way and for the same reason.
-///
-/// A value with no user `inspect` anywhere inside it is handed to the host
-/// whole. That is not just an optimization: the host owns the rendering of
-/// every other shape — the `name: value` shorthand for a symbol key, `[...]`
-/// for a cycle, Struct, Set, Range — and re-deriving any of it here would be a
-/// second implementation to keep in step.
 /// `undef_method` / `remove_method` (named by `op`) of `m` on `cls`. Either is a
 /// NameError when there is nothing to drop: `undef` looks through the whole
 /// ancestry, `remove_method` at `cls` alone.
@@ -34931,21 +34907,13 @@ fn drop_method(cls: &str, op: &str, m: &str) -> Result<(), String> {
     ))
 }
 
-/// The class of `v` when it is an exception whose class defines its own `to_s`
-/// — the case `Exception#inspect` has to run user code for.
-fn exception_with_own_to_s(v: &Value) -> Option<String> {
-    let class = with_host(|h| h.object_class(v))?;
-    (with_host(|h| h.is_exception_class(&class)) && defines_own(v, "to_s")).then_some(class)
-}
-
+/// The inspect string of a value: a user object's own `inspect` if it defines
+/// one, otherwise the host's rendering, in which every nested value that user
+/// code renders is rendered by it — at any depth, inside any container, struct
+/// or instance variable.
 pub(crate) fn inspect_of(v: &Value) -> Result<String, String> {
-    if !reaches_user_inspect(v, 0) {
-        return Ok(with_host(|h| h.inspect(v)));
-    }
-    if defines_own(v, "inspect") {
-        // An `inspect` that raises propagates, as it does in MRI — swallowing
-        // it printed the default `#<A>` for an object whose rendering had in
-        // fact failed.
+    if with_host(|h| h.has_own_inspect(v)) {
+        // An `inspect` that raises propagates, as it does in MRI.
         let s = dispatch(v, "inspect", &[], None)?;
         return Ok(with_host(|h| h.as_str(&s).unwrap_or_default()));
     }
@@ -34954,84 +34922,59 @@ pub(crate) fn inspect_of(v: &Value) -> Result<String, String> {
 
 /// [`inspect_of`] past the receiver's own `inspect`: the built-in rendering.
 fn inspect_default(v: &Value) -> Result<String, String> {
-    if let Some(class) = exception_with_own_to_s(v) {
-        // MRI's `exc_inspect` renders `rb_obj_as_string(exc)` — the user's
-        // `to_s` — in the shape the host uses for the stored message.
-        let s = dispatch(v, "to_s", &[], None)?;
-        let msg = with_host(|h| h.to_s(&s));
-        return Ok(if msg.is_empty() {
-            class
-        } else if msg.contains('\n') {
-            format!("#<{class}:{}>", crate::host::inspect_string(&msg))
-        } else {
-            format!("#<{class}: {msg}>")
-        });
-    }
-    if let Some(items) = with_host(|h| h.as_array(v)) {
-        let inner: Vec<String> = items.iter().map(inspect_of).collect::<Result<_, _>>()?;
-        return Ok(format!("[{}]", inner.join(", ")));
-    }
-    if let Some(map) = with_host(|h| h.as_hash(v)) {
-        // The same key prefix `PyHost::inspect_hash` writes — literally the
-        // same function — so a hash that happens to hold a user object still
-        // prints its other keys the way every other hash does.
-        let parts: Vec<String> = map
-            .iter()
-            .map(|(k, val)| {
-                let vs = inspect_of(val)?;
-                let prefix = match user_key(k, 0) {
-                    Some(key) => format!("{} => ", inspect_of(&key)?),
-                    None => with_host(|h| h.hash_entry_prefix(k)),
-                };
-                Ok(format!("{prefix}{vs}"))
-            })
-            .collect::<Result<_, String>>()?;
-        return Ok(format!("{{{}}}", parts.join(", ")));
-    }
-    Ok(with_host(|h| h.inspect(v)))
-}
-
-/// Whether `v`, or anything an Array or Hash inside it holds, is an instance
-/// whose class defines `inspect`. Bounded depth so a self-referential container
-/// cannot spin: past it, the host's own cycle guard takes over.
-fn reaches_user_inspect(v: &Value, depth: u32) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    if defines_own(v, "inspect") || exception_with_own_to_s(v).is_some() {
-        return true;
-    }
-    if let Some(items) = with_host(|h| h.as_array(v)) {
-        return items.iter().any(|x| reaches_user_inspect(x, depth + 1));
-    }
-    if let Some(map) = with_host(|h| h.as_hash(v)) {
-        return map.keys().any(|k| user_key(k, depth).is_some())
-            || map.values().any(|x| reaches_user_inspect(x, depth + 1));
-    }
-    false
-}
-
-/// The key `k` as a value, when it reaches an object with its own `inspect`.
-/// Only an identity-keyed object can, directly or inside an Array key, so every
-/// other key is answered without rebuilding a value for it.
-fn user_key(k: &RKey, depth: u32) -> Option<Value> {
-    fn holds_identity(k: &RKey) -> bool {
-        match k {
-            RKey::Identity(_) => true,
-            RKey::Array(ks) => ks.iter().any(holds_identity),
-            _ => false,
+    let class = with_host(|h| h.object_class(v));
+    let mut ivars = None;
+    if let Some(class) = class {
+        if with_host(|h| h.is_exception_class(&class)) && defines_own(v, "to_s") {
+            // MRI's `exc_inspect` renders `rb_obj_as_string(exc)` — the user's
+            // `to_s` — in the shape the host uses for the stored message.
+            let s = dispatch(v, "to_s", &[], None)?;
+            let msg = with_host(|h| h.to_s(&s));
+            return Ok(if msg.is_empty() {
+                class
+            } else if msg.contains('\n') {
+                format!("#<{class}:{}>", crate::host::inspect_string(&msg))
+            } else {
+                format!("#<{class}: {msg}>")
+            });
+        }
+        let hook = crate::host::INSPECTED_IVARS;
+        if defines_own(v, hook) {
+            let shown = call_instance_method(v.clone(), &class, hook, &[], None)?;
+            ivars = with_host(|h| {
+                h.as_array(&shown)
+                    .map(|a| a.iter().map(|s| h.to_s(s)).collect::<Vec<_>>())
+            });
         }
     }
-    if !holds_identity(k) {
-        return None;
+    let (text, deferred) = with_host(|h| h.inspect_deferring(v, ivars.as_deref()));
+    if deferred.is_empty() {
+        return Ok(text);
     }
-    let key = with_host(|h| h.key_value(k));
-    reaches_user_inspect(&key, depth + 1).then_some(key)
+    // The odd pieces are the indices between the placeholder brackets.
+    let mut out = String::with_capacity(text.len());
+    for (i, piece) in text.split(crate::host::DEFERRED).enumerate() {
+        match piece.parse::<usize>().ok().and_then(|n| deferred.get(n)) {
+            Some((value, under)) if i % 2 == 1 => {
+                let outer = with_host(|h| h.swap_rendering(under.clone()));
+                let shown = inspect_of(value);
+                with_host(|h| h.swap_rendering(outer));
+                out.push_str(&shown?);
+            }
+            _ => out.push_str(piece),
+        }
+    }
+    Ok(out)
 }
 
-/// An Array or a Hash — the two containers whose `to_s` is their `inspect`.
-fn is_container(v: &Value) -> bool {
-    with_host(|h| h.as_array(v).is_some() || h.as_hash(v).is_some())
+/// The built-ins whose `to_s` is an alias of their `inspect`.
+fn to_s_is_inspect(v: &Value) -> bool {
+    with_host(|h| {
+        h.as_array(v).is_some()
+            || h.as_hash(v).is_some()
+            || h.as_set(v).is_some()
+            || h.object_class(v).is_some_and(|c| h.is_struct_class(&c))
+    })
 }
 
 /// Whether `v` answers `name` with a user-written method: a singleton
@@ -35042,7 +34985,7 @@ pub(crate) fn defines_own(v: &Value, name: &str) -> bool {
     with_host(|h| {
         h.find_singleton_method(v, name).is_some()
             || h.find_singleton_define_method(v, name).is_some()
-            || h.object_class(v)
+            || h.user_class(v)
                 .is_some_and(|cls| h.find_method(&cls, name).is_some())
     })
 }
@@ -35348,14 +35291,14 @@ fn exc_detailed_message(recv: &Value, cls: &str, highlight: bool) -> Result<Stri
 /// The display string of a value — a user object's own `to_s` if it defines one,
 /// otherwise the host's default. Used by `puts`/`print`/interpolation.
 fn display(v: &Value) -> String {
-    if is_container(v) && reaches_user_inspect(v, 0) {
-        if let Ok(s) = inspect_of(v) {
-            return s;
-        }
-    }
     if defines_own(v, "to_s") {
         if let Ok(s) = dispatch(v, "to_s", &[], None) {
             return with_host(|h| h.as_str(&s).unwrap_or_default());
+        }
+    }
+    if to_s_is_inspect(v) {
+        if let Ok(s) = inspect_default(v) {
+            return s;
         }
     }
     with_host(|h| h.to_s(v))

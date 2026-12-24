@@ -1595,6 +1595,13 @@ struct AroundCall {
     def_class: Option<String>,
 }
 
+/// Brackets the index of a value [`RubyHost::inspect_deferring`] left to user
+/// code. No rendering contains it otherwise: `inspect` escapes a NUL.
+pub(crate) const DEFERRED: char = '\0';
+
+/// The private hook naming the instance variables `Kernel#inspect` shows.
+pub(crate) const INSPECTED_IVARS: &str = "instance_variables_to_inspect";
+
 /// The Ruby runtime.
 pub struct RubyHost {
     heap: Vec<RObj>,
@@ -1613,9 +1620,10 @@ pub struct RubyHost {
     last_match: Value,
     match_owner: u64,
     parked_matches: HashMap<u64, Value>,
-    /// `def`s a later `define_method` of the same name replaced, by
-    /// `(class, name)` — see [`RubyHost::reassert_hoisted_def`].
-    shadowed_defs: HashMap<(String, String), MethodDef>,
+    /// The methods compiled class bodies define, by `(body, singleton, name)`
+    /// where `body` is the `__class_body__N` of the opening. A program is loaded
+    /// whole, but each method exists only once its line has run.
+    body_defs: HashMap<(String, bool, String), MethodDef>,
     /// The definition each UnboundMethod (and the Methods bound from it)
     /// captured when it was made, by heap id.
     method_snapshots: HashMap<u32, (MethodDef, String)>,
@@ -1820,12 +1828,7 @@ pub struct RubyHost {
     /// ActiveSupport's `attr_internal` builds `view_runtime`/`view_runtime=` this
     /// way: `attr_writer :_view_runtime; alias_method :view_runtime=, :_view_runtime=`.
     attr_aliases: IndexMap<String, IndexMap<String, (String, bool)>>,
-    /// The `def self.method_added` / `singleton_method_added` bodies the
-    /// compiler hoisted out of class bodies, by `(class, hook)` in body order.
-    /// MRI has no such method until that line runs, so each is installed only
-    /// when its body announces it (`activate_hoisted_hook`) — which also keeps a
-    /// later reopening's hook from replacing an earlier one before its time.
-    hoisted_hooks: HashMap<(String, String), std::collections::VecDeque<MethodDef>>,
+
     /// `define_method`-created instance methods: class → name → block Proc.
     define_methods: IndexMap<String, IndexMap<String, Value>>,
     /// Per-object singleton methods (`def obj.m`, `class << obj`, and bare `def`
@@ -1946,6 +1949,9 @@ pub struct RubyHost {
     /// A stack, not a set: `[x, x]` renders `x` twice because the first render
     /// pops before the second begins; only genuine re-entry elides.
     rendering: Vec<u32>,
+    /// While [`RubyHost::inspect_deferring`] renders: the values user code has
+    /// to render, each with the `rendering` stack it was met under.
+    deferred: Option<Vec<(Value, Vec<u32>)>>,
 }
 
 /// One live `SQLite3::Database`, indexed by `RObj::Db.id`. Wraps the owned
@@ -2372,7 +2378,9 @@ thread_local! {
 /// its body was stashed under) onto the active eval target, if any. Answers the
 /// target it registered on.
 pub fn apply_def_target(real: &str, synth: &str) -> Option<DefTarget> {
-    let target = DEF_TARGET.with(|t| t.borrow().last().cloned())?;
+    let target = DEF_TARGET
+        .with(|t| t.borrow().last().cloned())
+        .filter(|t| !matches!(t, DefTarget::None))?;
     let def = with_host(|h| h.method_def(synth))?;
     with_host(|h| match &target {
         DefTarget::Instance(c) => h.add_instance_method(c, real, def),
@@ -2544,7 +2552,7 @@ pub fn eval_in_place(src: &str) -> Result<Value, String> {
             }
         }
         for (name, mut def) in prog.classes {
-            h.note_hoisted_hooks(&name, &mut def);
+            h.set_aside_body_defs(&mut def);
             merge_class(&mut h.classes, name, def);
         }
         h.begins.extend(prog.begins);
@@ -2670,7 +2678,7 @@ impl RubyHost {
             match_owner: u64::MAX,
             parked_matches: HashMap::new(),
             enum_matches: HashMap::new(),
-            shadowed_defs: HashMap::new(),
+            body_defs: HashMap::new(),
             method_snapshots: HashMap::new(),
             enum_feeds: HashMap::new(),
             binary_regexps: false,
@@ -2700,6 +2708,7 @@ impl RubyHost {
             frozen: HashSet::new(),
             enum_sinks: Vec::new(),
             rendering: Vec::new(),
+            deferred: None,
             multi_yield_packs: HashSet::new(),
             class_gen: 0,
             ancestry_cache: std::cell::RefCell::new(AncestryCache::default()),
@@ -2738,7 +2747,7 @@ impl RubyHost {
             class_object_ids: IndexMap::new(),
             attr_accessors: IndexMap::new(),
             attr_aliases: IndexMap::new(),
-            hoisted_hooks: HashMap::new(),
+
             define_methods: IndexMap::new(),
             singleton_methods: IndexMap::new(),
             object_extends: HashMap::new(),
@@ -2819,29 +2828,59 @@ impl RubyHost {
         }
     }
 
-    /// Set aside the method hooks a compiled class definition hoisted.
-    fn note_hoisted_hooks(&mut self, class: &str, def: &mut ClassDef) {
-        for hook in ["method_added", "singleton_method_added"] {
-            if let Some(m) = def.class_methods.shift_remove(hook) {
-                self.hoisted_hooks
-                    .entry((class.to_string(), hook.to_string()))
-                    .or_default()
-                    .push_back(m);
+    /// Keep the methods of a compiled class opening out of the class until its
+    /// body reaches them ([`Self::install_body_defs`]).
+    fn set_aside_body_defs(&mut self, def: &mut ClassDef) {
+        let is_body = |name: &String| name.starts_with("__class_body__");
+        let Some(body) = def.class_methods.keys().find(|k| is_body(k)).cloned() else {
+            return;
+        };
+        for (singleton, table) in [(false, &mut def.methods), (true, &mut def.class_methods)] {
+            for (name, method) in std::mem::take(table) {
+                if is_body(&name) {
+                    table.insert(name, method);
+                } else {
+                    self.body_defs
+                        .insert((body.clone(), singleton, name), method);
+                }
             }
         }
     }
-    /// The class body has reached a hoisted `def self.<name>`: install it.
-    pub fn activate_hoisted_hook(&mut self, class: &str, name: &str) {
-        if self.hoisted_hooks.is_empty() {
+    /// The running class body of `class` has reached the statement defining
+    /// `names`.
+    pub fn install_body_defs(&mut self, class: &str, singleton: bool, names: &[String]) {
+        let Some(body) = self.cur_scope().method_name.clone() else {
             return;
+        };
+        for name in names {
+            let key = (body.clone(), singleton, name.clone());
+            let Some(def) = self.body_defs.get(&key).cloned() else {
+                continue;
+            };
+            if singleton {
+                self.add_class_method(class, name, def);
+            } else {
+                self.add_instance_method(class, name, def);
+            }
         }
-        let key = (class.to_string(), name.to_string());
-        if let Some(m) = self.hoisted_hooks.get_mut(&key).and_then(|q| q.pop_front()) {
-            self.classes
-                .entry(class.to_string())
-                .or_default()
-                .class_methods
-                .insert(name.to_string(), m);
+    }
+    /// The class a plain `def` inside the running method body adds to: the one
+    /// that method belongs to.
+    pub fn def_owner(&mut self) -> Option<String> {
+        self.cur_scope().def_class.clone()
+    }
+    /// Define the stashed method `synth` as `name`: on `class`, or as a method
+    /// of Object.
+    pub fn define_stashed(&mut self, class: Option<&str>, name: &str, synth: &str) {
+        let Some(def) = self.methods.get(synth).cloned() else {
+            return;
+        };
+        match class {
+            Some(c) => self.add_instance_method(c, name, def),
+            None => {
+                self.lift_undef("Object", name);
+                self.methods.insert(name.to_string(), def);
+            }
         }
     }
     /// Install compiled methods, classes, begin-blocks, and block templates
@@ -2873,7 +2912,7 @@ impl RubyHost {
             self.methods.insert(name, def);
         }
         for (name, mut def) in classes {
-            self.note_hoisted_hooks(&name, &mut def);
+            self.set_aside_body_defs(&mut def);
             merge_class(&mut self.classes, name, def);
         }
         // Append, never replace: a `require`/`load` (or each REPL line) merges a
@@ -5843,6 +5882,24 @@ impl RubyHost {
             _ => self.class_name(v).to_string(),
         }
     }
+    /// The user class of `v`: an object's own, or the subclass of a builtin
+    /// collection a native value was built as.
+    pub fn user_class(&self, v: &Value) -> Option<String> {
+        if let Value::Obj(id) = v {
+            if let Some(cls) = self.class_overrides.get(id) {
+                return Some(cls.clone());
+            }
+        }
+        self.object_class(v)
+    }
+    /// A copy of the builtin-subclass instance `v` as the plain builtin.
+    pub fn as_plain_builtin(&mut self, v: &Value) -> Value {
+        let copy = self.dup_value(v);
+        if let Value::Obj(id) = &copy {
+            self.class_overrides.shift_remove(id);
+        }
+        copy
+    }
     /// The class used to *route* a value to its builtin method table: the raw
     /// native type for an override-backed builtin-subclass instance (so `Hash`
     /// ops still reach `dispatch_hash`), else `class_of`. Method resolution and
@@ -5909,6 +5966,7 @@ impl RubyHost {
                 "Hash" => return Some("Hash"),
                 "Array" => return Some("Array"),
                 "String" => return Some("String"),
+                "Set" => return Some("Set"),
                 _ => {}
             }
             cur = self
@@ -6525,14 +6583,8 @@ impl RubyHost {
     /// install a shadowing tombstone; removing the own method is enough for the
     /// load-time uses gems make of it).
     pub fn remove_instance_method(&mut self, cls: &str, name: &str) {
-        let removed = self
-            .classes_mut()
-            .get_mut(cls)
-            .and_then(|def| def.methods.shift_remove(name));
-        // A hoisted `def` further down the same class body brings it back.
-        if let Some(def) = removed {
-            self.shadowed_defs
-                .insert((cls.to_string(), name.to_string()), def);
+        if let Some(def) = self.classes_mut().get_mut(cls) {
+            def.methods.shift_remove(name);
         }
         self.drop_define_method(cls, name);
         if let Some(attached) = Self::metaclass_attached(cls) {
@@ -7381,6 +7433,9 @@ impl RubyHost {
     /// Register a class method (`def self.m` equivalent) on a class at runtime
     /// (`def Klass.m`, `Klass.instance_eval { def m }`).
     pub fn add_class_method(&mut self, class: &str, name: &str, def: MethodDef) {
+        let metaclass = format!("#<Class:{class}>");
+        self.drop_define_method(&metaclass, name);
+        self.lift_undef(&metaclass, name);
         self.classes
             .entry(class.to_string())
             .or_default()
@@ -7392,8 +7447,9 @@ impl RubyHost {
         // A `def` replaces a `define_method` of the same name on this class.
         self.drop_define_method(class, name);
         self.lift_undef(class, name);
-        self.shadowed_defs
-            .remove(&(class.to_string(), name.to_string()));
+        if let Some(m) = self.alias_originals.get_mut(class) {
+            m.shift_remove(name);
+        }
         self.classes
             .entry(class.to_string())
             .or_default()
@@ -7412,33 +7468,11 @@ impl RubyHost {
             m.shift_remove(name);
         }
     }
-    /// The class body has reached the hoisted `def name`: it replaces a
-    /// `define_method` of that name the body ran earlier, and comes back if one
-    /// had set it aside. (A hoisted method is installed before its body runs,
-    /// so which of the two is newer is decided here, in source order.)
-    pub fn reassert_hoisted_def(&mut self, class: &str, name: &str) {
-        let key = (class.to_string(), name.to_string());
-        self.lift_undef(class, name);
-        if let Some(def) = self.shadowed_defs.remove(&key) {
-            self.drop_define_method(class, name);
-            if let Some(c) = self.classes.get_mut(class) {
-                c.methods.insert(name.to_string(), def);
-            }
-        } else if self.has_own_define_method(class, name) {
-            self.drop_define_method(class, name);
-        }
-    }
     /// Register a `define_method`-created instance method (a block Proc) on a class.
     pub fn add_define_method(&mut self, class: &str, name: &str, proc: Value) {
-        // It replaces a `def` of the same name on this class, which is set
-        // aside in case a later hoisted `def` of the name reclaims it.
-        if let Some(def) = self
-            .classes
-            .get_mut(class)
-            .and_then(|c| c.methods.shift_remove(name))
-        {
-            self.shadowed_defs
-                .insert((class.to_string(), name.to_string()), def);
+        // It replaces a `def` of the same name on this class.
+        if let Some(c) = self.classes.get_mut(class) {
+            c.methods.shift_remove(name);
         }
         self.lift_undef(class, name);
         self.define_methods
@@ -7490,116 +7524,7 @@ impl RubyHost {
     /// after a subclass overrides the target — `HashWithIndifferentAccess` aliases
     /// the native `[]=` to `regular_writer`, then overrides `[]=`; without the
     /// snapshot the override recurses into itself through the alias.
-    /// Whether `method` is a native method of builtin `base` that a subclass
-    /// commonly aliases to save before overriding. Not exhaustive — it only needs
-    /// to cover the "alias the inherited native method, then redefine it" idiom.
-    fn is_native_builtin_method(base: &str, method: &str) -> bool {
-        match base {
-            "Hash" => matches!(
-                method,
-                "[]" | "[]="
-                    | "store"
-                    | "fetch"
-                    | "delete"
-                    | "update"
-                    | "merge"
-                    | "merge!"
-                    | "each"
-                    | "each_pair"
-                    | "keys"
-                    | "values"
-                    | "key?"
-                    | "has_key?"
-                    | "include?"
-                    | "dig"
-                    | "to_hash"
-                    | "to_a"
-                    | "size"
-                    | "length"
-                    | "default"
-                    | "default="
-                    | "default_proc"
-                    | "default_proc="
-                    | "replace"
-                    | "clear"
-                    | "assoc"
-                    | "rassoc"
-                    | "select"
-                    | "reject"
-                    | "invert"
-                    | "key"
-                    | "values_at"
-                    | "slice"
-            ),
-            "Array" => matches!(
-                method,
-                "[]" | "[]="
-                    | "push"
-                    | "<<"
-                    | "pop"
-                    | "shift"
-                    | "unshift"
-                    | "each"
-                    | "map"
-                    | "size"
-                    | "length"
-                    | "first"
-                    | "last"
-                    | "to_a"
-                    | "to_ary"
-                    | "concat"
-                    | "replace"
-                    | "insert"
-                    | "delete"
-                    | "index"
-                    | "include?"
-            ),
-            "String" => matches!(
-                method,
-                "[]" | "[]="
-                    | "<<"
-                    | "concat"
-                    | "replace"
-                    | "length"
-                    | "size"
-                    | "to_s"
-                    | "to_str"
-                    | "each_char"
-                    | "gsub"
-                    | "sub"
-            ),
-            _ => false,
-        }
-    }
     pub fn register_alias(&mut self, class: &str, alias_name: &str, target: &str) {
-        // A builtin-backed subclass aliasing a native method of its base captures
-        // the native method, even if the subclass also overrides it (rubylang
-        // hoists the override into the method table, so a plain lookup would find
-        // it and recurse). HashWithIndifferentAccess aliases native `[]=` to
-        // `regular_writer`, then overrides `[]=` to call `regular_writer`.
-        if let Some(base) = self.builtin_container_root(class) {
-            if Self::is_native_builtin_method(base, target) {
-                self.method_aliases
-                    .entry(class.to_string())
-                    .or_default()
-                    .insert(alias_name.to_string(), format!("\u{1}native:{target}"));
-                return;
-            }
-        }
-        // A snapshot alias of a native Kernel function (`alias_method
-        // :zeitwerk_original_require, :require`, taken *before* Zeitwerk's
-        // `def require` in source order). This MUST precede the user-method
-        // lookup: rubylang hoists a same-body `def require` into the method table
-        // before the runtime `alias_method` runs, so a plain lookup would capture
-        // the override — whose body calls the alias — and recurse forever. The
-        // native marker forwards to the builtin instead.
-        if crate::builtins::is_kernel_function(target) {
-            self.method_aliases
-                .entry(class.to_string())
-                .or_default()
-                .insert(alias_name.to_string(), format!("\u{1}native:{target}"));
-            return;
-        }
         if let Some((def, _)) = self.find_method_owner(class, target) {
             self.add_instance_method(class, alias_name, def);
             // Remember the original so `super` from the alias resolves as `target`
@@ -10194,8 +10119,7 @@ impl RubyHost {
                 Some(RObj::Complex { re, im }) => self.complex_to_s(&re, &im),
                 Some(RObj::Set(map)) => {
                     let items: Vec<Value> = map.values().cloned().collect();
-                    let inner: Vec<String> = items.iter().map(|v| self.inspect(v)).collect();
-                    format!("Set[{}]", inner.join(", "))
+                    self.inspect_set(v, &items)
                 }
                 Some(RObj::Time(t)) => t.to_s(),
                 // `Range#to_s` is each endpoint's `to_s` (a nil one is empty).
@@ -10393,6 +10317,87 @@ impl RubyHost {
     /// `rendering` with `to_s`, so a struct whose member is the struct itself
     /// elides once no matter which of the two entered first.
     pub fn inspect(&mut self, v: &Value) -> String {
+        let in_cycle = matches!(v, Value::Obj(id) if self.rendering.contains(id));
+        if self.deferred.is_none() || in_cycle || !self.user_rendered(v) {
+            return self.inspect_itself(v);
+        }
+        let under = self.rendering.clone();
+        let deferred = self.deferred.get_or_insert_with(Vec::new);
+        deferred.push((v.clone(), under));
+        format!("{DEFERRED}{}{DEFERRED}", deferred.len() - 1)
+    }
+
+    /// Whether rendering `v` runs user code: its own `inspect`, an exception's
+    /// own `to_s` (`exc_inspect` prints it), or the hook that picks which
+    /// instance variables `Kernel#inspect` shows.
+    fn user_rendered(&self, v: &Value) -> bool {
+        self.has_own_inspect(v)
+            || self.object_class(v).is_some_and(|cls| {
+                self.find_method(&cls, INSPECTED_IVARS).is_some()
+                    || (self.is_exception_class(&cls)
+                        && (self.find_method(&cls, "to_s").is_some()
+                            || self.find_singleton_method(v, "to_s").is_some()))
+            })
+    }
+
+    /// Whether `v` answers `inspect` with user code.
+    pub fn has_own_inspect(&self, v: &Value) -> bool {
+        if let Some(cls) = self.classref_name(v) {
+            return self.find_class_method_owner(&cls, "inspect").is_some();
+        }
+        self.find_singleton_method(v, "inspect").is_some()
+            || self.find_singleton_define_method(v, "inspect").is_some()
+            || self.user_class(v).is_some_and(|cls| {
+                self.find_method(&cls, "inspect").is_some()
+                    || self.find_define_method(&cls, "inspect").is_some()
+                    || self.find_alias(&cls, "inspect").is_some()
+            })
+    }
+
+    /// The built-in rendering of `v`, with a `DEFERRED index DEFERRED`
+    /// placeholder for every value inside it that user code renders. Those come
+    /// back in the order they were met: running them needs the host borrow this
+    /// call holds. `ivars` restricts the instance variables shown.
+    pub fn inspect_deferring(
+        &mut self,
+        v: &Value,
+        ivars: Option<&[String]>,
+    ) -> (String, Vec<(Value, Vec<u32>)>) {
+        let outer = self.deferred.replace(Vec::new());
+        let out = match (ivars, self.obj(v).cloned()) {
+            (Some(shown), Some(RObj::Object { class, ivars })) => {
+                let ivars = ivars
+                    .into_iter()
+                    .filter(|(k, _)| {
+                        shown
+                            .iter()
+                            .any(|s| s.strip_prefix('@') == Some(k.as_str()))
+                    })
+                    .collect();
+                self.inspect_ivars(v, &class, &ivars)
+            }
+            _ => self.inspect_itself(v),
+        };
+        let met = std::mem::replace(&mut self.deferred, outer).unwrap_or_default();
+        (out, met)
+    }
+
+    /// Make `under` the values being rendered, answering the previous ones.
+    pub fn swap_rendering(&mut self, under: Vec<u32>) -> Vec<u32> {
+        std::mem::replace(&mut self.rendering, under)
+    }
+
+    fn inspect_ivars(&mut self, v: &Value, class: &str, ivars: &IndexMap<String, Value>) -> String {
+        let mut out = format!("#<{class}:{}", self.object_address(v));
+        for (i, (k, val)) in ivars.iter().enumerate() {
+            out.push_str(if i == 0 { " " } else { ", " });
+            out.push_str(&format!("@{k}={}", self.inspect(&val.clone())));
+        }
+        out.push('>');
+        out
+    }
+
+    fn inspect_itself(&mut self, v: &Value) -> String {
         let Some((id, marker)) = self.cycle_marker(v) else {
             return self.inspect_uncycled(v);
         };
@@ -10452,8 +10457,8 @@ impl RubyHost {
                     format!("({re_s}{sign}{mag}{unit})")
                 }
                 Some(RObj::Set(map)) => {
-                    let inner: Vec<String> = map.values().map(|v| self.inspect(v)).collect();
-                    format!("Set[{}]", inner.join(", "))
+                    let items: Vec<Value> = map.values().cloned().collect();
+                    self.inspect_set(v, &items)
                 }
                 Some(RObj::Array(items)) => self.inspect_array(&items),
                 Some(RObj::Hash { map, .. }) => self.inspect_hash(&map),
@@ -10590,13 +10595,7 @@ impl RubyHost {
                 // is this object's heap slot, not MRI's pointer; no two runs of
                 // MRI agree on it either.
                 Some(RObj::Object { class, ivars }) if self.is_plain_object(&class) => {
-                    let mut out = format!("#<{class}:{}", self.object_address(v));
-                    for (i, (k, val)) in ivars.iter().enumerate() {
-                        out.push_str(if i == 0 { " " } else { ", " });
-                        out.push_str(&format!("@{k}={}", self.inspect(&val.clone())));
-                    }
-                    out.push('>');
-                    out
+                    self.inspect_ivars(v, &class, &ivars)
                 }
                 // A `keyword_init: true` struct class shows the option.
                 Some(RObj::ClassRef(n))
@@ -10610,6 +10609,15 @@ impl RubyHost {
         }
     }
 
+    /// `Set[1, 2]`, and `#<Sub: {1, 2}>` for an instance of a subclass.
+    fn inspect_set(&mut self, set: &Value, items: &[Value]) -> String {
+        let inner: Vec<String> = items.iter().map(|v| self.inspect(v)).collect();
+        let inner = inner.join(", ");
+        match self.user_class(set) {
+            Some(cls) if cls != "Set" => format!("#<{cls}: {{{inner}}}>"),
+            _ => format!("Set[{inner}]"),
+        }
+    }
     fn inspect_array(&mut self, items: &[Value]) -> String {
         let parts: Vec<String> = items.iter().map(|it| self.inspect(it)).collect();
         format!("[{}]", parts.join(", "))
@@ -13784,6 +13792,21 @@ pub fn call_super_blk(
                 crate::builtins::exception_initialize(&self_obj, &recv_class, &args)?;
             } else if with_host(|h| h.is_struct_class(&recv_class)) {
                 crate::builtins::struct_default_init(&self_obj, &recv_class, &args)?;
+            } else if let Some(root) =
+                with_host(|h| h.builtin_container_root(&h.class_of(&self_obj)))
+            {
+                // Array/Hash/String/Set#initialize fills the receiver.
+                let block = match block_override {
+                    Some(b) => Some(b),
+                    None => with_host(|h| h.cur_scope().block.clone()),
+                };
+                let built = crate::builtins::dispatch_classref(root, "new", &args, block)?;
+                with_host(|h| {
+                    if let (Some(new), Some(slot)) = (h.obj(&built).cloned(), h.obj_mut(&self_obj))
+                    {
+                        *slot = new;
+                    }
+                });
             }
             return Ok(Value::Undef);
         }
@@ -13969,7 +13992,12 @@ pub fn call_super_blk(
                 Some(b) => Some(b),
                 None => with_host(|h| h.cur_scope().block.clone()),
             };
-            let r = crate::builtins::dispatch_by_type(&base, &self_obj, &method, &args, block);
+            // `inspect`/`to_s` render the elements, whose own `inspect` may run.
+            let r = if matches!(method.as_str(), "inspect" | "to_s") {
+                crate::builtins::dispatch_native(&self_obj, &method, &args, block)
+            } else {
+                crate::builtins::dispatch_by_type(&base, &self_obj, &method, &args, block)
+            };
             match &r {
                 Ok(_) => return r,
                 Err(e) if !e.starts_with("undefined method") => return r,

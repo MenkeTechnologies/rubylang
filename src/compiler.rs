@@ -1703,14 +1703,13 @@ impl Compiler {
                         self.kstr(b, &synth);
                         b.emit(Op::CallBuiltin(ops::DEFINE_SINGLETON, 3), self.cur_line);
                     }
-                    // A plain `def`: hoisted as a top-level method (available
-                    // before the line runs), plus a runtime `DEFINE_METHOD_DYN`
-                    // that registers it on the active `class_eval`/`instance_eval`
-                    // target when one is in effect. `def` evaluates to `:name`.
+                    // A plain `def`: stashed, and registered when the line runs
+                    // by a `DEFINE_METHOD_DYN` on the active `class_eval`/
+                    // `instance_eval` target, the enclosing method's class, or
+                    // Object. `def` evaluates to `:name`.
                     None => {
                         let def = self.compile_method_named(name, params, body)?;
                         let synth = format!("__def{}__", next_synth_id());
-                        self.methods.push((name.clone(), def.clone()));
                         self.methods.push((synth.clone(), def));
                         self.kstr(b, name);
                         self.kstr(b, &synth);
@@ -3096,7 +3095,33 @@ impl Compiler {
                 map.insert(name.to_string(), vis);
             }
         };
+        // The methods compiled into the ClassDef that a statement of the body
+        // announces: each goes live at that statement (`install_body_defs`).
+        let mut announced: [Vec<String>; 2] = Default::default();
         for stmt in body {
+            // A second `def` of a name in one body: the ClassDef holds one body
+            // per name, so this one is defined when its line runs. What the
+            // statements in between see (`alias old x`) is then the first.
+            if let Expr::Def {
+                name,
+                singleton,
+                singleton_recv: None,
+                ..
+            } = &stmt.expr
+            {
+                let taken = if *singleton {
+                    class_methods.contains_key(name)
+                } else {
+                    methods.contains_key(name) && !module_function_mode
+                };
+                if taken {
+                    if !*singleton {
+                        record_vis(name, vis_mode, &mut visibility);
+                    }
+                    init_body.push(stmt.clone());
+                    continue;
+                }
+            }
             match &stmt.expr {
                 // `def Klass.m` / `def obj.m` inside a class body carries an
                 // explicit receiver — defer to runtime (via `__class_body__`).
@@ -3424,15 +3449,32 @@ impl Compiler {
                 Expr::SingletonClass { recv: Some(_), .. } => init_body.push(stmt.clone()),
                 _ => init_body.push(stmt.clone()),
             }
-            // The methods this statement registered up front announce
-            // themselves here, at the statement's position in the body. A
-            // hoisted `def self.method_added` is only live from its own
-            // announcement on (see `fire_method_hook`).
+            // The methods this statement compiled into the ClassDef are defined
+            // here, at the statement's position in the body.
             let (inst, sing) = hoisted_method_names(stmt);
-            for (hook, names) in [("method_added", inst), ("singleton_method_added", sing)] {
+            for (i, (hook, names)) in [("method_added", inst), ("singleton_method_added", sing)]
+                .into_iter()
+                .enumerate()
+            {
                 if !names.is_empty() {
+                    announced[i].extend(names.iter().cloned());
                     init_body.push(method_hook_stmt(hook, names, stmt.line));
                 }
+            }
+        }
+        // Methods no statement announces — the module-method copies
+        // `module_function` makes — are there from the start of the body.
+        for (i, (kind, table)) in [("instance", &methods), ("singleton", &class_methods)]
+            .into_iter()
+            .enumerate()
+        {
+            let rest: Vec<String> = table
+                .keys()
+                .filter(|k| !announced[i].contains(k))
+                .cloned()
+                .collect();
+            if !rest.is_empty() {
+                init_body.insert(0, method_hook_stmt(kind, rest, self.cur_line));
             }
         }
         // Compile the leftover body as a synthetic class method so it can run with
@@ -3799,12 +3841,12 @@ fn block_pass_expr(block: &Block) -> Option<&Expr> {
     }
 }
 
-/// The pseudo-call a class body runs where a statement the compiler hoisted
-/// defined methods; it lowers to `METHOD_HOOK`. `<` cannot begin a Ruby method
-/// name, so no source program can spell a call to it.
+/// The pseudo-call a class body runs where a statement whose methods were
+/// compiled into the ClassDef stands; it lowers to `METHOD_HOOK`. `<` cannot
+/// begin a Ruby method name, so no source program can spell a call to it.
 const METHOD_HOOK_CALL: &str = "<method-hook>";
 
-/// The `METHOD_HOOK_CALL` statement firing `hook` for `names`.
+/// The `METHOD_HOOK_CALL` statement defining `names` and firing `hook` for them.
 fn method_hook_stmt(hook: &str, names: Vec<String>, line: u32) -> Stmt {
     let mut args = vec![Expr::Str(vec![StrPart::Lit(hook.to_string())])];
     args.extend(names.into_iter().map(Expr::Symbol));

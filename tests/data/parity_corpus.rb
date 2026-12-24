@@ -9128,3 +9128,103 @@ t { [S1.name, S1.to_s, S1.respond_to?(:zip), S1.respond_to?(:qq), S1.instance_me
 module Loud; def to_s = super.upcase; def ==(o) = o == 1 || super; end
 class T1; include Loud; end
 t { [T1.new.to_s[0, 5], T1.new == 1, T1.new == 2] }
+#==#
+# ── a method exists from its def line on: aliases, redefinition, visibility and hooks see the body so far ──
+def t; p yield; rescue Exception => e; puts "#{e.class}: #{e.message}"; end
+class A1; def inspect = "u#{super.class}"; end
+class A2; alias ins inspect; def inspect = "<#{ins[0, 5]}>"; end
+class B2; def initialize = @b = A2.new; end
+t { A2.new }; t { [A2.new, {a: A1.new}] }; puts B2.new.inspect.sub(/0x\h+/, "")
+class M1; def a = 1; alias b a; def a = 2; def b2 = a; alias c a; def a = super rescue 9; end
+t { [M1.new.b, M1.new.b2, M1.new.c] }
+class M2; def a = 1; alias b a; def b = 2; end
+t { [M2.new.b, M2.new.a, M2.instance_method(:b).original_name] }
+t { helper }
+def helper = :h1
+t { helper }
+def helper = :h2
+t { helper }
+class M4; def setup; def inner = :in; self; end; end
+t { M4.new.setup.inner }; t { M4.new.inner }; t { inner }
+if false then def nope = 1 end
+t { nope }
+module Fn; module_function; def f(x) = x + 1; def g = f(1); end
+t { [Fn.g, Fn.f(3)] }
+class M6; private; def pv = 1; public; def pb = pv; def pv = 2; end
+t { M6.new.pb }; t { M6.new.pv }
+class M7; attr_accessor :q; def q = "o#{@q}"; end
+o = M7.new; o.q = 3; t { o.q }
+class M8; def q = 1; attr_reader :q; end
+t { M8.new.q }
+class M9; [1, 2].each { |i| define_method("d#{i}") { i } }; def d1 = :over; end
+t { [M9.new.d1, M9.new.d2] }
+class Object; def oo = :obj; end
+t { [1.oo, nil.oo, oo] }
+t { eval("def ev = 5; ev") }; t { ev }
+class String; def shout = upcase + "!"; alias old_up upcase; def upcase = "U" + old_up; end
+t { "ab".upcase }; t { "ab".shout }
+class Hash; alias of fetch; def fetch(*a) = (a.empty? ? 0 : of(*a)); end
+t { {a: 1}.fetch(:a) }
+begin; class Bad; def z1 = 1; raise "stop"; def z2 = 2; end; rescue => e; end
+t { Bad.new.z1 }; t { Bad.new.z2 }
+class Par; def self.inherited(k) = (super; (@k ||= []) << [k.name, k.instance_methods(false)]); def self.k = @k; end
+class Chi < Par; def c = 1; end
+t { Par.k }
+S2 = Struct.new(:a) do def tot = a + 1; def to_s = "S#{super[0,3]}"; end
+t { [S2.new(1).tot, S2.new(1).to_s] }
+class M3; p instance_methods(false); def y = 2; p instance_methods(false); p method_defined?(:z); def z = 3; end
+#==#
+# ── a nested value with its own inspect renders with it inside ivars, structs, sets, ranges and enumerators ──
+class A; def initialize(n = 1) = @n = n; def inspect = "A(#{@n})"; end
+class W; def initialize(x) = @x = x; end
+def s(x) = puts(x.inspect.gsub(/0x\h+/, "0x"))
+s W.new(A.new); s W.new([A.new, {k: A.new(2)}]); s W.new(W.new(A.new)); s [W.new(A.new)]; s({a: W.new(A.new)})
+P = Struct.new(:a, :b); s P.new(A.new, [A.new(3)]); D = Data.define(:q); s D.new(A.new); s D.new([W.new(A.new)])
+require 'set'; s Set[A.new]; s (Set[[A.new]]); 
+w = W.new(nil); w.instance_variable_set(:@x, [w, A.new]); s w
+class R; include Comparable; attr_reader :n; def initialize(n) = @n = n; def <=>(o) = n <=> o.n; def inspect = "R#{n}"; end
+s R.new(1)..R.new(2)
+require 'ostruct'; s OpenStruct.new(a: A.new)
+class S2 < Struct.new(:z); def inspect = "S2!"; end; s [S2.new(1)]; s W.new(S2.new(2)); s P.new(S2.new(1), 2)
+class Bad; def inspect = raise("boom"); end
+begin; s W.new(Bad.new); rescue => e; p e.message; end
+class Sub < Array; end; s Sub.new([A.new]); s W.new(Sub[A.new])
+class H; private def instance_variables_to_inspect = [:@a]; def initialize = (@a, @b = A.new, A.new); end; s H.new
+s [A.new].each; s [A.new].lazy; 
+class Cn; def self.inspect = "CN!"; end; s Cn; s [Cn]; s W.new(Cn); s P.new(Cn, 1)
+puts "#{[W.new(A.new)]}".gsub(/0x\h+/, "0x"); puts P.new(A.new).to_s
+begin; {A.new => 1}.fetch(W.new(A.new)); rescue KeyError => e; puts e.message.gsub(/0x\h+/, "0x"); end
+#==#
+# ── subclasses of Array, Hash, String and Set: [], new, super in initialize, class kept or dropped ──
+def t; p yield; rescue Exception => e; puts "#{e.class}: #{e.message}"; end
+class A; def inspect = "A!"; end
+class Ls < Array; def second = self[1]; end
+class Hs < Hash; end
+class St < String; def yell = upcase + "!"; end
+t { x = Ls[1, A.new]; [x, x.class, x.second, x.size, x == [1]] }
+t { x = Hs[a: 1]; [x, x.class] }; t { Hs[[[1, 2]]] }
+t { St.new("ab").yell }; t { St.new("ab").inspect }; t { "#{St.new("q")}" }; t { St.new("ab") + "c" }
+t { Ls.new([3, 4]).map { _1 + 1 }.class }; t { Ls.new(2) { |i| i } }
+t { Ls.new([1]) + [2] }; t { [1] + Ls.new([2]) }
+t { Hs.new(5)[:x] }; t { h = Hs.new; h[:a] = 2; h.merge({b: 1}).class }; t { Hs.new { |h, k| k }[:z] }
+t { Ls.new([1, 2]).to_a.class }; t { Ls.new([1, 2]).dup.class }; t { Hs[a: 1].to_h.class }
+t { a, b = Ls[1, 2]; [a, b] }; t { [*Ls[1, 2]] }; t { Ls[1, 2].is_a?(Array) }; t { Array === Ls[1] }
+t { case Ls[1, 2]; in [x, y]; [x, y]; end }
+t { Ls[3, 1].sort }; t { Ls[1, [2]].flatten.class }; t { Ls[1] <=> [2] }; t { [Ls[1]].flatten }
+t { St.new("a") == "a" }; t { {St.new("a") => 1}["a"] }; t { "xay".sub(St.new("a"), "b") }; t { St.new("abc")[0, 2].class }
+t { St.new("x").frozen? }; t { St.new("a b").split }; t { "z" + St.new("a") }; t { St.new("ab").upcase.class }
+class Str2 < St; def initialize(x) = (super(x * 2); @e = 1); attr_reader :e; end
+t { [Str2.new("a"), Str2.new("a").e] }
+class Stk < Array; def initialize = (super(); @n = 0); def push(x) = (@n += 1; super); attr_reader :n; end
+t { s = Stk.new; s.push(1); s.push(2); [s, s.n, s.pop] }
+class DH < Hash; def [](k) = super(k.to_s); def []=(k, v); super(k.to_s, v); end; end
+t { h = DH.new; h[:a] = 1; [h, h[:a], h["a"], h.fetch("a")] }
+require 'set'
+class Ss < Set; def tot = sum; end; class Si < Set; def initialize(*a) = (super(a); @k = 1); attr_reader :k; end
+t { [Ss.new([1, 2]).tot, Ss[1, 2].class, Ss.new([1]), Si.new(1, 2).k, Si.new(1, 2).size] }
+class Al < Array; def initialize(*a) = super(a); def <<(x) = super(x * 2); def inspect = "Al#{super}"; def to_s = "al"; end
+t { a = Al.new(1, 2); a << 3; [a, "#{a}", a.length] }
+class Dh < Hash; def initialize = super { |h, k| h[k] = k.to_s * 2 }; end
+t { d = Dh.new; d[:q]; d }
+class Da < Hash; def initialize(x) = super(x); end; t { Da.new(7)[:zz] }
+t { Ls.new([3, 4]).select { true }.class }; t { Ls.new([1]).frozen? }; t { Ls.new([1, 2]).each_slice(1).to_a }

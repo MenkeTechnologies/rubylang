@@ -969,15 +969,9 @@ Implemented and verified against the reference `ruby`:
   class methods, and constants are merged in, a redefined name replaces the
   earlier body, and `include`/`prepend`/`extend` mixins accumulate. Each opening's
   class body runs (they are stored under distinct synthetic `__class_body__N`
-  names, so side effects from every reopening fire). Caveat: rubylang installs all
-  class/method definitions at load time (methods and classes are usable before
-  their textual position — a pre-existing hoisting deviation from MRI), so when a
-  later reopening *redefines* a method the last definition wins for the whole run
-  rather than only after its textual point. Additive reopenings (distinct method
-  names) match MRI exactly. The same hoisting inverts `alias` followed by a
-  `def` of the alias name: `def a = 1; alias b a; def b = 2` answers `b == 1`
-  (MRI: 2), because the hoisted `def b` is installed before the runtime `alias`
-  copies `a`'s body over it; `Method#original_name` then still reports `:a`.
+  names, so side effects from every reopening fire). A method exists from its
+  `def` line on, as in MRI: a call or `alias` above the line sees what was
+  defined before it.
 - **Top-level `self`.** Fixed to `main`, an ordinary `Object`, so
   `self.class.name == "Object"` (was `"NilClass"`). Top-level instance variables
   now live on that object, and it prints as `main` (see the `Method` section).
@@ -1015,18 +1009,9 @@ Honest limitations of this surface:
   `local_variable_set` of a new name creates it in the captured scope itself,
   where MRI keeps it visible only through the Binding. String
   `class_eval`/`instance_eval` rebind `self` but share the caller's local scope.
-- **A bare `def` is still hoisted globally in addition to registering on an eval
-  target.** Because top-level/`in-block` `def`s are hoisted into the method table
-  at compile time, a `def` inside `class_eval`/`instance_eval` also leaves a
-  same-named top-level method behind (harmless pollution; the eval-target
-  registration is what dispatch uses). A `def` inside an *ordinary* method body
-  called from within an eval is correctly isolated (hoists, does not hit the eval
-  target).
 - **Hook firing order approximates MRI.** Hooks fire from the class-definition
   site in source order (`inherited` before the body, `included`/`extended`/
-  `prepended` after), which is correct for observing *which* class triggered the
-  hook; exact interleaving with surrounding output can differ because class
-  bodies are otherwise hoisted.
+  `prepended` after), where MRI fires a mixin hook at the `include` itself.
 - **`respond_to?` on builtin receivers is permissive.** A user object reports
   accurately: it consults the receiver's class method table (own methods,
   inherited methods, included/prepended-module methods, `define_method` blocks,
@@ -1065,15 +1050,15 @@ Honest limitations of this surface:
   interpolation, and a refinement being active inside its own `refine` block
   before any `using`.
 - **`method_added` / `singleton_method_added` fire where each method is
-  defined — fixed.** The methods a class body hoists (`def`, `def self.m`,
+  defined — fixed.** The methods compiled with a class body (`def`, `def self.m`,
   `private def`, `attr_*`, the `def`s of `class << self`) are announced by a
   statement the compiler leaves at their position, so the hook runs in source
   order between the body's other statements; `define_method`, `alias_method`/
   `alias`, `class_eval { def }`, `define_singleton_method`, `def obj.m` and
-  `instance_eval { def }` fire at run time. A hoisted hook method is inert until
-  its own announcement (MRI has not defined it yet), so a body's earlier `def`s
+  `instance_eval { def }` fire at run time. A hook method does not exist until
+  its own line has run, so a body's earlier `def`s
   reach only a superclass's hook. `define_method` and `def` replace each other
-  in definition order (a hoisted `def` reclaims its name at its position), and
+  in definition order, and
   an UnboundMethod keeps the definition it was made from, so the
   wrap-in-`method_added` memoization idiom works. A top-level `def` (or one
   run with `self` = main) fires `Object.method_added`, and a hook defined again
@@ -1403,9 +1388,6 @@ Honest limitations of this surface:
   - **`IO#sync` — fixed.** `sync` answered the IO itself; it is now the flag
     (`true` for `$stderr` and sockets, `false` otherwise until `sync=` sets
     it), and `fsync` answers 0.
-  - Methods redefined under the same name later in a file, and classes reopened
-    inside a block, are hoisted at compile time, so every earlier call sees the
-    last definition.
   - Fibers, `Thread`s and external `Enumerator#next` run on a 1 MiB native stack
     (a debug build overflows it, aborting the process, at a few hundred nested
     Ruby calls) while the frame-depth guard allows 2000 on the main thread.
