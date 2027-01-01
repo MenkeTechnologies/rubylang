@@ -474,15 +474,16 @@ class, equal message, equal backtrace.
 - **Locals of a statement that did not run — fixed.** One assigned in a skipped
   or interrupted `begin` body read as an undefined name, and a block assigning a
   local whose own assignment was skipped (`r = 2 if false; xs.each { r = 5 }`)
-  wrote to a local of its own.
+  wrote to a local of its own. Residue: a local first assigned in a `begin`
+  body that raises is not seen by a block in its `rescue` clause
+  (`begin; raise; r = 2; rescue; xs.each { r = 5 }; end` leaves `r` nil).
 - **Escapes in an interpolated Regexp — fixed.** They were decoded as a
   String's, so `/\b#{x}\b/` matched backspaces. `Regexp#source` also drops the
   backslash of an escaped delimiter, and `inspect`/`to_s` escape `/`.
 - **Visibility inside a block class body — fixed.** A bare `private`,
   `protected` or `module_function` in `Class.new { }`, `class_eval { }`,
-  `Struct.new { }` or an `if` of a class body had no effect. Residue: in a
-  String `class_eval` it still has none, and one inside an `if` does not reach
-  the `def`s after the `if`.
+  `Struct.new { }` or an `if` of a class body had no effect. Residue: one
+  inside an `if` does not reach the `def`s after the `if`.
 - **Constants of `class << self` — fixed.** They belong to the singleton class,
   not to the class around it.
 - **`at_exit` — fixed.** Handlers run last-registered first as the program
