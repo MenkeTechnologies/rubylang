@@ -9,6 +9,11 @@
 //! The conversions keep MRI's double-precision arithmetic (`floor(365.25 * y)`
 //! and friends) so the results agree with the reference to the day.
 
+use crate::date_parse::zone_to_diff;
+use crate::host::UNIX_EPOCH_JDN;
+use num_rational::BigRational;
+use num_traits::{ToPrimitive, Zero};
+
 /// `Date::ITALY`: Julian Day Number of the Gregorian reform in Italy.
 pub const ITALY: f64 = 2_299_161.0;
 /// `Date::ENGLAND`: Julian Day Number of the Gregorian reform in England.
@@ -257,6 +262,8 @@ pub enum Frag {
     /// A fraction `num / den` (`sec_fraction`, the `%Q` milliseconds).
     Rat(i64, i64),
     Str(String),
+    /// A key present with a nil value (the offset of an unknown zone).
+    Nil,
 }
 
 /// The fragment hash `date__strptime` fills, in insertion order (it becomes a
@@ -280,7 +287,7 @@ impl Frags {
             None => self.0.push((k, v)),
         }
     }
-    fn del(&mut self, k: &str) -> Option<Frag> {
+    pub(crate) fn del(&mut self, k: &str) -> Option<Frag> {
         let i = self.0.iter().position(|(n, _)| *n == k)?;
         Some(self.0.remove(i).1)
     }
@@ -652,11 +659,7 @@ fn strptime_internal(s: &[u8], fmt: &[u8], h: &mut Frags) -> Option<usize> {
                 let zone = String::from_utf8_lossy(&rest[..l]).into_owned();
                 si += l;
                 h.set("zone", Frag::Str(zone.clone()));
-                if let Some(off) = zone_to_diff(&zone) {
-                    h.set("offset", Frag::Int(off));
-                } else {
-                    h.set("offset", Frag::Str(String::new()));
-                }
+                h.set("offset", zone_to_diff(&zone));
             }
             b'%' => {
                 if s[si] != b'%' {
@@ -683,53 +686,6 @@ fn strptime_internal(s: &[u8], fmt: &[u8], h: &mut Frags) -> Option<usize> {
     Some(si)
 }
 
-/// The UTC offset in seconds of a numeric zone token (`+09:00`, `-0500`,
-/// `UTC+3`, `Z`/`UTC`/`GMT`). `None` for a named zone other than those; MRI's
-/// `date_zone_to_diff` also knows the abbreviation table, which this does not.
-fn zone_to_diff(z: &str) -> Option<i64> {
-    let lower = z.to_ascii_lowercase();
-    if matches!(lower.as_str(), "z" | "utc" | "gmt" | "ut") {
-        return Some(0);
-    }
-    let body = ["gmt", "utc", "ut"]
-        .iter()
-        .find_map(|p| lower.strip_prefix(p))
-        .unwrap_or(&lower);
-    let (sign, digits) = match body.as_bytes().first()? {
-        b'+' => (1, &body[1..]),
-        b'-' => (-1, &body[1..]),
-        _ => return None,
-    };
-    let parts: Vec<&str> = digits.split([':', ',', '.']).collect();
-    let (h, m, s) = if parts.len() == 1 {
-        let d = parts[0];
-        match d.len() {
-            1 | 2 => (d.parse().ok()?, 0, 0),
-            3 => (d[..1].parse().ok()?, d[1..].parse().ok()?, 0),
-            4 => (d[..2].parse().ok()?, d[2..].parse().ok()?, 0),
-            5 => (
-                d[..1].parse().ok()?,
-                d[1..3].parse().ok()?,
-                d[3..].parse().ok()?,
-            ),
-            _ => (
-                d[..2].parse().ok()?,
-                d[2..4].parse().ok()?,
-                d[4..6].parse().ok()?,
-            ),
-        }
-    } else {
-        let p = |i: usize| {
-            parts
-                .get(i)
-                .and_then(|x| x.parse::<i64>().ok())
-                .unwrap_or(0)
-        };
-        (p(0), p(1), p(2))
-    };
-    Some(sign * (h * 3600 + m * 60 + s))
-}
-
 /// `date__strptime`: `Date._strptime(str, fmt)`. `None` when the string does
 /// not match; any unmatched tail is recorded under `leftover`.
 pub fn strptime(s: &str, fmt: &str) -> Option<Frags> {
@@ -754,28 +710,143 @@ pub fn strptime(s: &str, fmt: &str) -> Option<Frags> {
     Some(h)
 }
 
-/// `d_new_by_frags` for `Date`: the JD the fragments name, filling missing
-/// leading fields from `today_jd` and trailing ones with their minimum
-/// (`rt_complete_frags`), then trying each calendar in MRI's order
-/// (`rt__valid_date_frags_p`). `None` is MRI's `Date::Error`.
+/// A `DateTime`: an exact instant and the offset it is viewed at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DateTime {
+    /// Seconds since the Unix epoch.
+    pub secs: BigRational,
+    /// Seconds east of UTC.
+    pub off: i64,
+}
+
+impl DateTime {
+    /// The instant of a local day and time of day at `off`.
+    pub fn new(jd: i64, hour: i64, min: i64, sec: i64, subsec: BigRational, off: i64) -> Self {
+        let whole = (jd - UNIX_EPOCH_JDN) * 86_400 + hour * 3600 + min * 60 + sec - off;
+        DateTime {
+            secs: BigRational::from_integer(whole.into()) + subsec,
+            off,
+        }
+    }
+
+    /// The local day (JD), second of the day, and fraction of a second.
+    pub fn local(&self) -> (i64, i64, BigRational) {
+        let whole = self.secs.floor();
+        let t = whole.to_integer().to_i64().unwrap_or(0) + self.off;
+        let jd = t.div_euclid(86_400) + UNIX_EPOCH_JDN;
+        (jd, t.rem_euclid(86_400), &self.secs - whole)
+    }
+
+    /// The local day as a count since the Unix epoch.
+    pub fn local_days(&self) -> i64 {
+        self.local().0 - UNIX_EPOCH_JDN
+    }
+
+    /// `DateTime#to_s`.
+    pub fn to_s(&self) -> String {
+        let (jd, sod, _) = self.local();
+        let (y, m, d) = jd_to_civil(jd, ITALY);
+        let (sign, off) = (if self.off < 0 { '-' } else { '+' }, self.off.abs() / 60);
+        format!(
+            "{}-{m:02}-{d:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+            fmt_year(y),
+            sod / 3600,
+            sod % 3600 / 60,
+            sod % 60,
+            off / 60,
+            off % 60
+        )
+    }
+
+    /// `DateTime#inspect` (`mk_inspect`): the UTC day, second and nanosecond,
+    /// then the offset and the calendar start.
+    pub fn inspect(&self) -> String {
+        let utc = DateTime {
+            secs: self.secs.clone(),
+            off: 0,
+        };
+        let (jd, sod, subsec) = utc.local();
+        let ns = subsec * BigRational::from_integer(1_000_000_000.into());
+        let ns = if ns.is_integer() {
+            ns.to_string()
+        } else {
+            format!("({ns})")
+        };
+        format!(
+            "#<DateTime: {} (({jd}j,{sod}s,{ns}n),{:+}s,{ITALY:.0}j)>",
+            self.to_s(),
+            self.off
+        )
+    }
+}
+
+/// `c_valid_time_p`: a negative field counts from the end, and 24:00:00 is the
+/// one time past 23:59:59.
+pub fn valid_time(h: i64, m: i64, s: i64) -> Option<(i64, i64, i64)> {
+    let h = if h < 0 { h + 24 } else { h };
+    let m = if m < 0 { m + 60 } else { m };
+    let s = if s < 0 { s + 60 } else { s };
+    let ok = (0..=24).contains(&h)
+        && (0..60).contains(&m)
+        && (0..60).contains(&s)
+        && (h < 24 || (m == 0 && s == 0));
+    ok.then_some((h, m, s))
+}
+
+/// `dt_new_by_frags`: the `DateTime` the fragments name, `None` for MRI's
+/// `Date::Error`.
+pub fn datetime_from_frags(h: &Frags, today_jd: i64, sg: f64) -> Option<DateTime> {
+    let (jd, h) = resolve_frags(h, today_jd, sg, true)?;
+    let g = |k: &str| h.int(k).unwrap_or(0);
+    let (hour, min, sec) = valid_time(g("hour"), g("min"), g("sec").min(59))?;
+    let subsec = match h.get("sec_fraction") {
+        Some(Frag::Rat(n, d)) => BigRational::new((*n).into(), (*d).into()),
+        _ => BigRational::zero(),
+    };
+    let off = g("offset");
+    let off = if off.abs() > 86_400 { 0 } else { off };
+    Some(DateTime::new(jd, hour, min, sec, subsec, off))
+}
+
+/// `d_new_by_frags` for `Date`: the JD the fragments name. `None` is MRI's
+/// `Date::Error`.
 pub fn jd_from_frags(h: &Frags, today_jd: i64, sg: f64) -> Option<i64> {
+    resolve_frags(h, today_jd, sg, false).map(|(jd, _)| jd)
+}
+
+/// The JD the fragments name and the fragments completed: missing leading
+/// fields come from `today_jd` and trailing ones from their minimum
+/// (`rt_complete_frags`), then each calendar is tried in MRI's order
+/// (`rt__valid_date_frags_p`). A time alone names today only for a `DateTime`.
+fn resolve_frags(h: &Frags, today_jd: i64, sg: f64, datetime: bool) -> Option<(i64, Frags)> {
     let g = |k: &str| h.int(k);
     if g("jd").is_none() && g("yday").is_none() {
         if let (Some(y), Some(m), Some(d)) = (g("year"), g("mon"), g("mday")) {
-            return valid_civil(y, m, d, sg);
+            return Some((valid_civil(y, m, d, sg)?, h.clone()));
         }
     }
     let mut h = h.clone();
-    // rt_rewrite_frags: whole `seconds` since the epoch name the day.
+    // rt_rewrite_frags: `seconds` since the epoch name the day and the time.
     if let Some(sec) = h.del("seconds") {
-        let secs = match sec {
-            Frag::Int(n) => n,
-            Frag::Rat(n, d) => n.div_euclid(d),
-            Frag::Str(_) => 0,
-        } + h.int("offset").unwrap_or(0);
-        h.set("jd", Frag::Int(2_440_588 + secs.div_euclid(86_400)));
+        let (n, d) = match sec {
+            Frag::Int(n) => (n, 1),
+            Frag::Rat(n, d) => (n, d),
+            Frag::Str(_) | Frag::Nil => (0, 1),
+        };
+        let secs = n.div_euclid(d) + h.int("offset").unwrap_or(0);
+        let sod = secs.rem_euclid(86_400);
+        h.set("jd", Frag::Int(UNIX_EPOCH_JDN + secs.div_euclid(86_400)));
+        h.set("hour", Frag::Int(sod / 3600));
+        h.set("min", Frag::Int(sod % 3600 / 60));
+        h.set("sec", Frag::Int(sod % 60));
+        h.set("sec_fraction", Frag::Rat(n.rem_euclid(d), d));
     }
-    complete_frags(&mut h, today_jd, sg);
+    complete_frags(&mut h, today_jd, sg, datetime);
+    jd_of_complete(&h, sg).map(|jd| (jd, h))
+}
+
+/// `rt__valid_date_frags_p`: the JD of completed fragments.
+fn jd_of_complete(h: &Frags, sg: f64) -> Option<i64> {
     let g = |k: &str| h.int(k);
     if let Some(jd) = g("jd") {
         return Some(jd);
@@ -813,7 +884,7 @@ pub fn jd_from_frags(h: &Frags, today_jd: i64, sg: f64) -> Option<i64> {
 
 /// `rt_complete_frags`, date part: pick the calendar whose fields are most
 /// present and fill the gaps.
-fn complete_frags(h: &mut Frags, today_jd: i64, sg: f64) {
+fn complete_frags(h: &mut Frags, today_jd: i64, sg: f64, datetime: bool) {
     const TAB: [(&str, &[&str]); 11] = [
         ("time", &["hour", "min", "sec"]),
         ("", &["jd"]),
@@ -875,6 +946,7 @@ fn complete_frags(h: &mut Frags, today_jd: i64, sg: f64) {
         }
     };
     match k {
+        "time" if datetime => h.set("jd", Frag::Int(today_jd)),
         "ordinal" => {
             default(h, "year", ty);
             default(h, "yday", 1);
@@ -982,10 +1054,7 @@ pub fn iso8601(s: &str) -> Frags {
         }
         if let Some(z) = c.get(at + 4) {
             h.set("zone", Frag::Str(z.as_str().to_string()));
-            h.set(
-                "offset",
-                zone_to_diff(z.as_str()).map_or(Frag::Str(String::new()), Frag::Int),
-            );
+            h.set("offset", zone_to_diff(z.as_str()));
         }
     };
     if let Some(c) = pats[0].captures(s) {

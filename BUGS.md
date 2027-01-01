@@ -1299,8 +1299,7 @@ Honest limitations of this surface:
 - **Known divergences left as they are.** `sort`/`sort_by` keep ties in
   order (a stable sort); MRI's order of ties is its host libc's `qsort_r`
   (BSD's on macOS, glibc's on Linux) and differs between the two, so there is
-  no single answer to match. `Hash#rehash` cannot see a mutated Array key's
-  new hash, because keys are stored as their value at insertion.
+  no single answer to match.
   `singleton_class.prepend(M)` does not put `M` ahead of the object's
   singleton methods.
 - **`ObjectSpace._id2ref` inverts `object_id` — fixed.** It answered nil for
@@ -1331,8 +1330,13 @@ Honest limitations of this surface:
   - A frozen Class/Module accepts `def`, `attr_*` and `const_set`; an object's
     `singleton_class.frozen?` is false; `-"lit"` and `"lit".freeze` are not
     interned, so `equal?` across two of them is false.
-  - `Hash#rehash` cannot see a mutated Array key (keys are snapshotted at
-    insertion), and string keys read back from `Hash#keys` are not frozen.
+  - **Hash keys keep the key object — fixed.** An Array, Hash, Set, Struct,
+    Range, Regexp, big Integer, Rational, Method or Enumerator key came back
+    from `keys`/`each`/`group_by`/`uniq`/`Set#first` as a rebuilt copy, or as
+    the String `"Obj(93)"` for the kinds with no copy; a key is now filed
+    under its value together with the object, and `Hash#rehash` refiles it. A
+    lookup by an equal key still finds an entry whose key object was mutated
+    after insertion, where MRI misses until `rehash`.
   - **`Encoding` — fixed.** Every encoding MRI defines is a row of
     `src/encoding_table.rs`, generated from the reference interpreter by
     `tools/gen_encoding_table.rb` (name, aliases, dummy / ASCII-compatible
@@ -2178,29 +2182,29 @@ Honest limitations of this surface:
   the end), `ordinal`, `commercial`, `jd`, `today` (local zone), the
   `valid_*?`/`leap?`/`gregorian_leap?`/`julian_leap?` predicates, `strptime`/
   `_strptime` (a port of `date__strptime` and MRI's fragment completion; the
-  `%Z` "… standard time" spelling and named-zone offsets beyond UTC/GMT are not
-  recognised) and `iso8601`/`_iso8601` (a port of `date__iso8601`). An
+  `%Z` "… standard time" spelling is not recognised), `parse`/`_parse` and
+  `iso8601`/`rfc3339`/`xmlschema`/`rfc2822`/`httpdate`/`jisx0301` with their
+  `_` forms and `limit:` (`src/date_parse.rs`, a port of `date_parse.c` with the
+  zone names of `zonetab.list`). An
   impossible date raises `Date::Error` (an `ArgumentError`). Instances answer
   the field readers (`year`…`yday`, `cwyear`/`cweek`/`cwday`, `jd`/`mjd`/`ajd`/
   `amjd`/`ld`, `start`, `julian?`/`gregorian?`), `to_s`/`iso8601`/`xmlschema`/
   `rfc3339`/`rfc2822`/`httpdate`/`asctime`/`jisx0301`, `strftime` (the `Time`
   formatter plus `%Q`), `step`/`upto`/`downto`, Date ranges, day and month
   arithmetic (`>>`/`<<` pull the day back to the end of a shorter month), and
-  key a Hash/Set/`uniq` by their day. Remaining differences: **`Date.parse`**
-  accepts only `YYYY-MM-DD` / `YYYY/MM/DD` (MRI's free-form `date__parse` is
-  not ported); **fractional days** are not carried, so `Date + Rational(1, 2)`
+  key a Hash/Set/`uniq` by their day. Remaining differences: **fractional days** are not carried, so `Date + Rational(1, 2)`
   raises and `Date - 1.5` truncates; a non-`ITALY` start argument is ignored. Day and month names are English whatever the
   locale, as in MRI (see Locale above).
-- **`DateTime`** (also available without `require "date"`; it is a `Date`
-  subclass carrying a time of day). `DateTime.new`/`civil` (year through second),
-  `DateTime.now` (UTC here), `DateTime.jd`, and `DateTime.parse` (ISO8601
-  `YYYY-MM-DDTHH:MM:SS` only) construct values. Field readers add `hour`/`min`/
-  `sec` to the `Date` set; `to_s`/`iso8601`/`inspect` use the ISO8601 form
-  (`2020-01-01T12:30:45+00:00`); `strftime`, day/month/year arithmetic (keeping
-  the time of day), `DateTime - DateTime → Rational` (in days), `to_date`,
-  `to_time` (a Time at the fixed offset `+0000`, as MRI's), and comparison/sort
-  all work over the same proleptic-Gregorian, UTC-only calendar. Fractional-second
-  and `DateTime.now` sub-second values are not bit-for-bit faithful (f64 storage).
+- **`DateTime`** (also available without `require "date"`; a `Date` subclass) is
+  an exact Rational instant viewed at a UTC offset (`src/date_core.rs`).
+  `new`/`civil`, `jd`, `ordinal`, `commercial`, `now`, `strptime` and every
+  parser `Date` has build one; the readers add `hour`/`min`/`sec`/
+  `sec_fraction`/`offset`/`zone`/`day_fraction`, and `new_offset`, `iso8601(n)`
+  and its siblings, `strftime`, exact arithmetic by Rational days, comparison
+  with a `Date`, `deconstruct_keys` and the `to_time`/`to_date` conversions
+  follow `date_core.c`. A non-`ITALY` start argument is ignored, as for `Date`.
+- **`time`** is the reference's own `time.rb`: `Time.parse`, `strptime`,
+  `iso8601`/`xmlschema`, `rfc2822`, `httpdate` and `zone_offset`.
 - **`Marshal`** is a port of `marshal.c` (format 4.8): `dump(obj[, io][,
   limit])` writes MRI's byte stream (the same `w_long` packing, symbol and
   object link tables, flonum-vs-heap-Float linking, `E`/`encoding` ivars), and
@@ -2208,10 +2212,10 @@ Honest limitations of this surface:
   the `proc` argument and `freeze:`. Covered: nil/true/false, Integers of any
   size, Floats, Strings (binary, US-ASCII, UTF-8, named encodings), Symbols,
   Arrays, Hashes (default value, `compare_by_identity`), Ranges, Sets, Structs
-  and `Data`, Regexps, Rational, Complex, `Date`, classes and modules, plain
+  and `Data`, Regexps, Rational, Complex, `Date`, `DateTime`, classes and modules, plain
   objects with their instance variables, exceptions (`mesg`/`bt`), shared
   references and cycles, and user `marshal_dump`/`marshal_load` and
-  `_dump`/`_load`. Remaining differences: **`Time`** and **`DateTime`** do not
+  `_dump`/`_load`. Remaining differences: **`Time`** does not
   dump (TypeError); a raised exception's dump omits MRI's `bt_locations`;
   instance variables on a String, Array or Hash are not written; a
   String/Array subclass (`C`) loads as its base class, and a singleton
@@ -2719,7 +2723,7 @@ Not modeled / boundaries:
   closures. A required method whose body uses a block or `begin`/`rescue` now
   dispatches to its own body, not a same-id body from another file.
 - **Builtin libraries stay no-ops.** `require` of a known standard-library name
-  the runtime provides natively or ignores (`set`, `date`, `time`,
+  the runtime provides natively or ignores (`set`, `date`,
   `securerandom`, and a fixed list of common stdlib names) returns `true`
   without a file search, so those names never map to a `.rb` on disk.
 - **Bundled pure-Ruby stdlib.** These are real
@@ -2732,7 +2736,7 @@ Not modeled / boundaries:
   of them (`rubygems/version`) before user code runs, so a synthetic entry there
   would show a script a feature it never required. `stdlib/ruby` holds the
   reference's own sources (`csv`, `optparse`, `logger`, `fileutils`, `tempfile`,
-  `forwardable`, `singleton`, `matrix`, `prime`, …), their comments removed, so
+  `forwardable`, `singleton`, `matrix`, `prime`, `time`, …), their comments removed, so
   those have the full API. The one other change is that `logger` opens the null
   device where the original opens its own source file to learn a path's flags.
   The hand-written ones cover the common surface, not the full API: `URI` parse/join/`encode_www_form` (HTTP/HTTPS/FTP + Generic, no

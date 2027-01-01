@@ -9290,3 +9290,585 @@ JSON::Ext::Generator
 [2, 4, 6]
 [1, 2]
 5
+#==#
+1: true
+2: true
+3: true
+4: (25231/172800)
+5: (-25231/172800)
+6: #<Date: 2024-02-29 ((2460370j,0s,0n),+0s,2299161j)>
+7: [#<DateTime: 2024-02-29T12:30:15+09:00 ((2460370j,12615s,500000000n),+32400s,2299161j)>, "2024-02-29T12:30:15+09:00", (3/8), "+09:00", 12, (1/2), (425151874831/172800), (10431788431/172800), 2460370, 60369, (90031/172800)]
+8: ["2024-02-29T12:30:15.500+09:00", "2024-02-29T12:30:15+09:00", "2024-02-29T12:30:15.50+09:00", "Thu, 29 Feb 2024 03:30:15 GMT", "Thu, 29 Feb 2024 12:30:15 +0900", "R06.02.29T12:30:15.5+09:00", "Thu Feb 29 12:30:15 2024", "2024-02-29T12:30:15+09:00", "+09:00 +0900 1709177415 500 1709177415500 2024-02-29"]
+9: [#<DateTime: 2024-02-29T03:30:15+00:00 ((2460370j,12615s,500000000n),+0s,2299161j)>, #<DateTime: 2024-02-28T22:30:15-05:00 ((2460370j,12615s,500000000n),-18000s,2299161j)>, #<DateTime: 2024-02-29T04:30:15+01:00 ((2460370j,12615s,500000000n),+3600s,2299161j)>]
+10: [#<DateTime: 2024-03-01T12:30:15+09:00 ((2460371j,12615s,500000000n),+32400s,2299161j)>, #<DateTime: 2024-03-01T00:30:15+09:00 ((2460370j,55815s,500000000n),+32400s,2299161j)>, #<DateTime: 2024-02-29T12:30:16+09:00 ((2460370j,12616s,500000000n),+32400s,2299161j)>, #<DateTime: 2024-03-29T12:30:15+09:00 ((2460399j,12615s,500000000n),+32400s,2299161j)>, #<DateTime: 2024-01-29T12:30:15+09:00 ((2460339j,12615s,500000000n),+32400s,2299161j)>, #<DateTime: 2025-02-28T12:30:15+09:00 ((2460735j,12615s,500000000n),+32400s,2299161j)>, #<DateTime: 2024-02-26T12:30:15+09:00 ((2460367j,12615s,500000000n),+32400s,2299161j)>, #<DateTime: 2025-02-28T12:30:15+09:00 ((2460735j,12615s,500000000n),+32400s,2299161j)>]
+11: [2024-02-29 12:30:15.5 +0900, #<Date: 2024-02-29 ((2460370j,0s,0n),+0s,2299161j)>, true, 9, 2024, 60, false, true, false]
+12: {year: 2024, hour: 12, zone: "+09:00"}
+13: {year: 2024, month: 2, day: 29, yday: 60, wday: 4}
+14: {year: 2024, month: 2, day: 29, yday: 60, wday: 4, hour: 12, min: 30, sec: 15, sec_fraction: (1/2), zone: "+09:00"}
+15: #<DateTime: 2020-01-02T03:04:05+09:00 ((2458850j,65045s,123000000n),+32400s,2299161j)>
+16: 10
+17: #<DateTime: 2026-06-01T00:00:00+00:00 ((2461193j,0s,0n),+0s,2299161j)>
+18: "Date::Error: invalid date"
+19: #<DateTime: 2020-01-02T00:00:00+00:00 ((2458851j,0s,0n),+0s,2299161j)>
+20: #<DateTime: 2020-01-01T23:59:59+00:00 ((2458850j,86399s,0n),+0s,2299161j)>
+21: #<DateTime: 2001-02-03T04:05:06+07:00 ((2451943j,75906s,0n),+25200s,2299161j)>
+22: #<DateTime: 1969-12-31T23:59:59+00:00 ((2440587j,86399s,0n),+0s,2299161j)>
+23: #<DateTime: 2001-02-03T00:00:00+00:00 ((2451944j,0s,0n),+0s,2299161j)>
+24: #<Date: 2001-02-03 ((2451944j,0s,0n),+0s,2299161j)>
+25: #<DateTime: 2020-01-02T03:04:05+00:00 ((2458851j,11045s,0n),+0s,2299161j)>
+26: "Date::Error: invalid date"
+27: #<DateTime: 2001-02-03T00:00:00+00:00 ((2451944j,0s,0n),+0s,2299161j)>
+28: #<DateTime: 2001-02-03T00:00:00+07:00 ((2451943j,61200s,0n),+25200s,2299161j)>
+29: #<DateTime: 2001-02-03T04:05:06+07:00 ((2451943j,75906s,0n),+25200s,2299161j)>
+30: #<DateTime: 2001-02-03T04:05:06-07:00 ((2451944j,39906s,500000000n),-25200s,2299161j)>
+31: #<DateTime: 1970-01-01T02:00:00+02:00 ((2440588j,0s,0n),+7200s,2299161j)>
+32: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+33: true
+34: [#<DateTime: 2001-02-03T00:00:00+00:00 ((2451944j,0s,0n),+0s,2299161j)>, #<DateTime: 2001-02-03T12:00:00+00:00 ((2451944j,43200s,0n),+0s,2299161j)>, #<DateTime: 2001-02-04T00:00:00+00:00 ((2451945j,0s,0n),+0s,2299161j)>]
+35: [29, 1, 2]
+36: "NoMethodError: undefined method 'foo' for an instance of DateTime"
+37: nil
+38: true
+39: true
+40: 1
+41: "TypeError: expected numeric"
+42: #<DateTime: 2020-01-01T00:00:00+00:00 ((2458850j,0s,(1000000000/3)n),+0s,2299161j)>
+43: #<DateTime: 2020-02-29T01:00:00+00:00 ((2458909j,3600s,0n),+0s,2299161j)>
+44: #<DateTime: 2020-01-27T02:03:00+00:00 ((2458876j,7380s,0n),+0s,2299161j)>
+45: #<DateTime: 2020-05-30T06:00:00+00:00 ((2459000j,21600s,0n),+0s,2299161j)>
+46: #<DateTime: 2020-01-01T00:00:00+00:00 ((2458850j,0s,0n),+0s,2299161j)>
+47: #<DateTime: 2024-02-29T12:30:15+09:00 ((2460370j,12615s,500000000n),+32400s,2299161j)>
+48: "ArgumentError: string length (200) exceeds the limit 128"
+49: "TypeError: no implicit conversion of nil into String"
+50: {}
+51: {}
+52: "Date::Error: invalid date"
+53: {year: 2001, mon: 2, mday: 3, hour: 4, min: 5, sec: 6, zone: "+07:00", offset: 25200}
+54: {mon: 2, mday: 3}
+55: {hour: 10, min: 20, sec: 30, sec_fraction: (1/2), zone: "Z", offset: 0}
+56: {wday: 6, mday: 3, mon: 2, year: 2001, hour: 0, min: 0, sec: 0, zone: "GMT", offset: 0}
+57: {wday: 6, mon: 2, mday: 3, hour: 0, min: 0, sec: 0, year: 2001}
+58: {year: 2001, mon: 2, mday: 3}
+#==#
+_parse 2020-01-02: {year: 2020, mon: 1, mday: 2}
+_parse nocomp 2020-01-02: {year: 2020, mon: 1, mday: 2}
+Time 2020-01-02: 2020-01-02 00:00:00 +0000
+iso 2020-01-02: {mday: 2, year: 2020, mon: 1}
+T.iso 2020-01-02: "ArgumentError: invalid xmlschema format: \"2020-01-02\""
+_parse 2020/1/2: {year: 2020, mon: 1, mday: 2}
+_parse nocomp 2020/1/2: {year: 2020, mon: 1, mday: 2}
+Time 2020/1/2: 2020-01-02 00:00:00 +0000
+iso 2020/1/2: {}
+T.iso 2020/1/2: "ArgumentError: invalid xmlschema format: \"2020/1/2\""
+_parse 1/2/2020: {year: 2020, mon: 2, mday: 1}
+_parse nocomp 1/2/2020: {year: 2020, mon: 2, mday: 1}
+Time 1/2/2020: 2020-02-01 00:00:00 +0000
+iso 1/2/2020: {}
+T.iso 1/2/2020: "ArgumentError: invalid xmlschema format: \"1/2/2020\""
+_parse 2020.1.2: {year: 2020, mon: 1, mday: 2}
+_parse nocomp 2020.1.2: {year: 2020, mon: 1, mday: 2}
+Time 2020.1.2: 2020-01-02 00:00:00 +0000
+iso 2020.1.2: {}
+T.iso 2020.1.2: "ArgumentError: invalid xmlschema format: \"2020.1.2\""
+_parse 3 Mar 2021: {year: 2021, mon: 3, mday: 3}
+_parse nocomp 3 Mar 2021: {year: 2021, mon: 3, mday: 3}
+Time 3 Mar 2021: 2021-03-03 00:00:00 +0000
+iso 3 Mar 2021: {}
+T.iso 3 Mar 2021: "ArgumentError: invalid xmlschema format: \"3 Mar 2021\""
+_parse Mar 3 2021: {year: 2021, mon: 3, mday: 3}
+_parse nocomp Mar 3 2021: {year: 2021, mon: 3, mday: 3}
+Time Mar 3 2021: 2021-03-03 00:00:00 +0000
+iso Mar 3 2021: {}
+T.iso Mar 3 2021: "ArgumentError: invalid xmlschema format: \"Mar 3 2021\""
+_parse March 3, 2021: {year: 2021, mon: 3, mday: 3}
+_parse nocomp March 3, 2021: {year: 2021, mon: 3, mday: 3}
+Time March 3, 2021: 2021-03-03 00:00:00 +0000
+iso March 3, 2021: {}
+T.iso March 3, 2021: "ArgumentError: invalid xmlschema format: \"March 3, 2021\""
+_parse 3rd March 2021: {year: 2021, mon: 3, mday: 3}
+_parse nocomp 3rd March 2021: {year: 2021, mon: 3, mday: 3}
+Time 3rd March 2021: 2021-03-03 00:00:00 +0000
+iso 3rd March 2021: {}
+T.iso 3rd March 2021: "ArgumentError: invalid xmlschema format: \"3rd March 2021\""
+_parse Sat Aug 28 02:55:00 2000: {wday: 6, hour: 2, min: 55, sec: 0, year: 2000, mon: 8, mday: 28}
+_parse nocomp Sat Aug 28 02:55:00 2000: {wday: 6, hour: 2, min: 55, sec: 0, year: 2000, mon: 8, mday: 28}
+Time Sat Aug 28 02:55:00 2000: 2000-08-28 02:55:00 +0000
+iso Sat Aug 28 02:55:00 2000: {}
+T.iso Sat Aug 28 02:55:00 2000: "ArgumentError: invalid xmlschema format: \"Sat Aug 28 02:55:00 2000\""
+_parse Sat, 28 Aug 2000 02:55:50 +0000: {wday: 6, zone: "+0000", hour: 2, min: 55, sec: 50, year: 2000, mon: 8, mday: 28, offset: 0}
+_parse nocomp Sat, 28 Aug 2000 02:55:50 +0000: {wday: 6, zone: "+0000", hour: 2, min: 55, sec: 50, year: 2000, mon: 8, mday: 28, offset: 0}
+Time Sat, 28 Aug 2000 02:55:50 +0000: 2000-08-28 02:55:50 +0000
+iso Sat, 28 Aug 2000 02:55:50 +0000: {}
+T.iso Sat, 28 Aug 2000 02:55:50 +0000: "ArgumentError: invalid xmlschema format: \"Sat, 28 Aug 2000 02:55:50 +0000\""
+_parse 20200102: {year: 2020, mon: 1, mday: 2}
+_parse nocomp 20200102: {year: 2020, mon: 1, mday: 2}
+Time 20200102: 2020-01-02 00:00:00 +0000
+iso 20200102: {mday: 2, year: 2020, mon: 1}
+T.iso 20200102: "ArgumentError: invalid xmlschema format: \"20200102\""
+_parse 20200102T030405: {year: 2020, mon: 1, mday: 2, hour: 3, min: 4, sec: 5}
+_parse nocomp 20200102T030405: {year: 2020, mon: 1, mday: 2, hour: 3, min: 4, sec: 5}
+Time 20200102T030405: 2020-01-02 03:04:05 +0000
+iso 20200102T030405: {mday: 2, year: 2020, mon: 1, hour: 3, min: 4, sec: 5}
+T.iso 20200102T030405: "ArgumentError: invalid xmlschema format: \"20200102T030405\""
+_parse 20200102T030405Z: {year: 2020, mon: 1, mday: 2, hour: 3, min: 4, sec: 5, zone: "Z", offset: 0}
+_parse nocomp 20200102T030405Z: {year: 2020, mon: 1, mday: 2, hour: 3, min: 4, sec: 5, zone: "Z", offset: 0}
+Time 20200102T030405Z: 2020-01-02 03:04:05 UTC
+iso 20200102T030405Z: {mday: 2, year: 2020, mon: 1, hour: 3, min: 4, sec: 5, zone: "Z", offset: 0}
+T.iso 20200102T030405Z: "ArgumentError: invalid xmlschema format: \"20200102T030405Z\""
+_parse 20200102030405: {year: 2020, mon: 1, mday: 2, hour: 3, min: 4, sec: 5}
+_parse nocomp 20200102030405: {year: 2020, mon: 1, mday: 2, hour: 3, min: 4, sec: 5}
+Time 20200102030405: 2020-01-02 03:04:05 +0000
+iso 20200102030405: {mday: 2, year: 2020, mon: 1, hour: 3, min: 4, sec: 5}
+T.iso 20200102030405: "ArgumentError: invalid xmlschema format: \"20200102030405\""
+_parse 2020-W05-3: {cwyear: 2020, cweek: 5, cwday: 3}
+_parse nocomp 2020-W05-3: {cwyear: 2020, cweek: 5, cwday: 3}
+Time 2020-W05-3: "ArgumentError: no time information in \"2020-W05-3\""
+iso 2020-W05-3: {cweek: 5, cwday: 3, cwyear: 2020}
+T.iso 2020-W05-3: "ArgumentError: invalid xmlschema format: \"2020-W05-3\""
+_parse 2020W053: {cwyear: 2020, cweek: 5, cwday: 3}
+_parse nocomp 2020W053: {cwyear: 2020, cweek: 5, cwday: 3}
+Time 2020W053: "ArgumentError: no time information in \"2020W053\""
+iso 2020W053: {cweek: 5, cwday: 3, cwyear: 2020}
+T.iso 2020W053: "ArgumentError: invalid xmlschema format: \"2020W053\""
+_parse 2020-060: {year: 2020, yday: 60}
+_parse nocomp 2020-060: {year: 2020, yday: 60}
+Time 2020-060: 2020-02-29 00:00:00 +0000
+iso 2020-060: {yday: 60, year: 2020}
+T.iso 2020-060: "ArgumentError: invalid xmlschema format: \"2020-060\""
+_parse 2020060: {year: 2020, yday: 60}
+_parse nocomp 2020060: {year: 2020, yday: 60}
+Time 2020060: 2020-02-29 00:00:00 +0000
+iso 2020060: {yday: 60, year: 2020}
+T.iso 2020060: "ArgumentError: invalid xmlschema format: \"2020060\""
+_parse H31.04.30: {year: 2019, mon: 4, mday: 30}
+_parse nocomp H31.04.30: {year: 2019, mon: 4, mday: 30}
+Time H31.04.30: 2019-04-30 00:00:00 +0000
+iso H31.04.30: {}
+T.iso H31.04.30: "ArgumentError: invalid xmlschema format: \"H31.04.30\""
+_parse R2.1.2: {year: 2020, mon: 1, mday: 2}
+_parse nocomp R2.1.2: {year: 2020, mon: 1, mday: 2}
+Time R2.1.2: 2020-01-02 00:00:00 +0000
+iso R2.1.2: {}
+T.iso R2.1.2: "ArgumentError: invalid xmlschema format: \"R2.1.2\""
+_parse 10:20: {hour: 10, min: 20}
+_parse nocomp 10:20: {hour: 10, min: 20}
+Time 10:20: 2024-05-06 10:20:00 +0000
+iso 10:20: {hour: 10, min: 20}
+T.iso 10:20: "ArgumentError: invalid xmlschema format: \"10:20\""
+_parse 10:20:30.25: {hour: 10, min: 20, sec: 30, sec_fraction: (1/4)}
+_parse nocomp 10:20:30.25: {hour: 10, min: 20, sec: 30, sec_fraction: (1/4)}
+Time 10:20:30.25: 2024-05-06 10:20:30.25 +0000
+iso 10:20:30.25: {hour: 10, min: 20, sec: 30, sec_fraction: (1/4)}
+T.iso 10:20:30.25: "ArgumentError: invalid xmlschema format: \"10:20:30.25\""
+_parse 10pm: {hour: 22}
+_parse nocomp 10pm: {hour: 22}
+Time 10pm: 2024-05-06 22:00:00 +0000
+iso 10pm: {}
+T.iso 10pm: "ArgumentError: invalid xmlschema format: \"10pm\""
+_parse 10:20 am: {hour: 10, min: 20}
+_parse nocomp 10:20 am: {hour: 10, min: 20}
+Time 10:20 am: 2024-05-06 10:20:00 +0000
+iso 10:20 am: {}
+T.iso 10:20 am: "ArgumentError: invalid xmlschema format: \"10:20 am\""
+_parse 3am Mar 3: {zone: "Mar", hour: 3, mday: 3, offset: nil}
+_parse nocomp 3am Mar 3: {zone: "Mar", hour: 3, mday: 3, offset: nil}
+Time 3am Mar 3: 2024-05-03 03:00:00 +0000
+iso 3am Mar 3: {}
+T.iso 3am Mar 3: "ArgumentError: invalid xmlschema format: \"3am Mar 3\""
+_parse Jan: {mon: 1}
+_parse nocomp Jan: {mon: 1}
+Time Jan: 2024-01-01 00:00:00 +0000
+iso Jan: {}
+T.iso Jan: "ArgumentError: invalid xmlschema format: \"Jan\""
+_parse Jan 5: {mon: 1, mday: 5}
+_parse nocomp Jan 5: {mon: 1, mday: 5}
+Time Jan 5: 2024-01-05 00:00:00 +0000
+iso Jan 5: {}
+T.iso Jan 5: "ArgumentError: invalid xmlschema format: \"Jan 5\""
+_parse 5 Jan: {mon: 1, mday: 5}
+_parse nocomp 5 Jan: {mon: 1, mday: 5}
+Time 5 Jan: 2024-01-05 00:00:00 +0000
+iso 5 Jan: {}
+T.iso 5 Jan: "ArgumentError: invalid xmlschema format: \"5 Jan\""
+_parse '99 Jan 5: {year: 1999, mon: 1, mday: 5}
+_parse nocomp '99 Jan 5: {year: 99, mon: 1, mday: 5}
+Time '99 Jan 5: 1999-01-05 00:00:00 +0000
+iso '99 Jan 5: {}
+T.iso '99 Jan 5: "ArgumentError: invalid xmlschema format: \"'99 Jan 5\""
+_parse Jan 5 '99: {year: 1999, mon: 1, mday: 5}
+_parse nocomp Jan 5 '99: {year: 99, mon: 1, mday: 5}
+Time Jan 5 '99: 1999-01-05 00:00:00 +0000
+iso Jan 5 '99: {}
+T.iso Jan 5 '99: "ArgumentError: invalid xmlschema format: \"Jan 5 '99\""
+_parse 99-01-02: {year: 1999, mon: 1, mday: 2}
+_parse nocomp 99-01-02: {year: 99, mon: 1, mday: 2}
+Time 99-01-02: 1999-01-02 00:00:00 +0000
+iso 99-01-02: {mday: 2, year: 1999, mon: 1}
+T.iso 99-01-02: "ArgumentError: invalid xmlschema format: \"99-01-02\""
+_parse 1-2-3: {year: 2001, mon: 2, mday: 3}
+_parse nocomp 1-2-3: {year: 1, mon: 2, mday: 3}
+Time 1-2-3: 2001-02-03 00:00:00 +0000
+iso 1-2-3: {}
+T.iso 1-2-3: "ArgumentError: invalid xmlschema format: \"1-2-3\""
+_parse 12-25: {mday: 12, zone: "-25", offset: -90000}
+_parse nocomp 12-25: {mday: 12, zone: "-25", offset: -90000}
+Time 12-25: "ArgumentError: utc_offset out of range"
+iso 12-25: {year: 2012, mon: 25}
+T.iso 12-25: "ArgumentError: invalid xmlschema format: \"12-25\""
+_parse --12-25: {mon: 12, mday: 25}
+_parse nocomp --12-25: {mon: 12, mday: 25}
+Time --12-25: 2024-12-25 00:00:00 +0000
+iso --12-25: {mday: 25, mon: 12}
+T.iso --12-25: "ArgumentError: invalid xmlschema format: \"--12-25\""
+_parse -w-3: {cwday: 3}
+_parse nocomp -w-3: {cwday: 3}
+Time -w-3: "ArgumentError: no time information in \"-w-3\""
+iso -w-3: {cwday: 3}
+T.iso -w-3: "ArgumentError: invalid xmlschema format: \"-w-3\""
+_parse Monday: {wday: 1}
+_parse nocomp Monday: {wday: 1}
+Time Monday: "ArgumentError: no time information in \"Monday\""
+iso Monday: {}
+T.iso Monday: "ArgumentError: invalid xmlschema format: \"Monday\""
+_parse mon: {wday: 1}
+_parse nocomp mon: {wday: 1}
+Time mon: "ArgumentError: no time information in \"mon\""
+iso mon: {}
+T.iso mon: "ArgumentError: invalid xmlschema format: \"mon\""
+_parse tue 10:00: {wday: 2, hour: 10, min: 0}
+_parse nocomp tue 10:00: {wday: 2, hour: 10, min: 0}
+Time tue 10:00: 2024-05-06 10:00:00 +0000
+iso tue 10:00: {}
+T.iso tue 10:00: "ArgumentError: invalid xmlschema format: \"tue 10:00\""
+_parse 2020-01-02 03:04:05 EST: {zone: "EST", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: -18000}
+_parse nocomp 2020-01-02 03:04:05 EST: {zone: "EST", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: -18000}
+Time 2020-01-02 03:04:05 EST: 2020-01-02 03:04:05 -0500
+iso 2020-01-02 03:04:05 EST: {}
+T.iso 2020-01-02 03:04:05 EST: "ArgumentError: invalid xmlschema format: \"2020-01-02 03:04:05 EST\""
+_parse 2020-01-02 03:04:05 PDT: {zone: "PDT", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: -25200}
+_parse nocomp 2020-01-02 03:04:05 PDT: {zone: "PDT", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: -25200}
+Time 2020-01-02 03:04:05 PDT: 2020-01-02 03:04:05 -0700
+iso 2020-01-02 03:04:05 PDT: {}
+T.iso 2020-01-02 03:04:05 PDT: "ArgumentError: invalid xmlschema format: \"2020-01-02 03:04:05 PDT\""
+_parse 2020-01-02 03:04:05 Eastern Standard Time: {zone: "Eastern Standard Time", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: -18000}
+_parse nocomp 2020-01-02 03:04:05 Eastern Standard Time: {zone: "Eastern Standard Time", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: -18000}
+Time 2020-01-02 03:04:05 Eastern Standard Time: 2020-01-02 03:04:05 +0000
+iso 2020-01-02 03:04:05 Eastern Standard Time: {}
+T.iso 2020-01-02 03:04:05 Eastern Standard Time: "ArgumentError: invalid xmlschema format: \"2020-01-02 03:04:05 Eastern Standard Time\""
+_parse 2020-01-02 03:04:05 eastern daylight time: {zone: "eastern daylight time", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: -14400}
+_parse nocomp 2020-01-02 03:04:05 eastern daylight time: {zone: "eastern daylight time", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: -14400}
+Time 2020-01-02 03:04:05 eastern daylight time: 2020-01-02 03:04:05 +0000
+iso 2020-01-02 03:04:05 eastern daylight time: {}
+T.iso 2020-01-02 03:04:05 eastern daylight time: "ArgumentError: invalid xmlschema format: \"2020-01-02 03:04:05 eastern daylight time\""
+_parse 2020-01-02 03:04:05 +9: {zone: "+9", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: 32400}
+_parse nocomp 2020-01-02 03:04:05 +9: {zone: "+9", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: 32400}
+Time 2020-01-02 03:04:05 +9: 2020-01-02 03:04:05 +0000
+iso 2020-01-02 03:04:05 +9: {}
+T.iso 2020-01-02 03:04:05 +9: "ArgumentError: invalid xmlschema format: \"2020-01-02 03:04:05 +9\""
+_parse 2020-01-02 03:04:05 GMT+3: {zone: "GMT+3", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: 10800}
+_parse nocomp 2020-01-02 03:04:05 GMT+3: {zone: "GMT+3", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: 10800}
+Time 2020-01-02 03:04:05 GMT+3: 2020-01-02 03:04:05 +0000
+iso 2020-01-02 03:04:05 GMT+3: {}
+T.iso 2020-01-02 03:04:05 GMT+3: "ArgumentError: invalid xmlschema format: \"2020-01-02 03:04:05 GMT+3\""
+_parse 2020-01-02 03:04:05 UTC-03:30: {zone: "UTC-03:30", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: -12600}
+_parse nocomp 2020-01-02 03:04:05 UTC-03:30: {zone: "UTC-03:30", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: -12600}
+Time 2020-01-02 03:04:05 UTC-03:30: 2020-01-02 03:04:05 +0000
+iso 2020-01-02 03:04:05 UTC-03:30: {}
+T.iso 2020-01-02 03:04:05 UTC-03:30: "ArgumentError: invalid xmlschema format: \"2020-01-02 03:04:05 UTC-03:30\""
+_parse 2020-01-02 03:04:05 +05.5: {zone: "+05.5", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: 19800}
+_parse nocomp 2020-01-02 03:04:05 +05.5: {zone: "+05.5", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: 19800}
+Time 2020-01-02 03:04:05 +05.5: 2020-01-02 03:04:05 +0000
+iso 2020-01-02 03:04:05 +05.5: {}
+T.iso 2020-01-02 03:04:05 +05.5: "ArgumentError: invalid xmlschema format: \"2020-01-02 03:04:05 +05.5\""
+_parse 2020-01-02 03:04:05 xyz: {zone: "xyz", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: nil}
+_parse nocomp 2020-01-02 03:04:05 xyz: {zone: "xyz", hour: 3, min: 4, sec: 5, year: 2020, mon: 1, mday: 2, offset: nil}
+Time 2020-01-02 03:04:05 xyz: 2020-01-02 03:04:05 +0000
+iso 2020-01-02 03:04:05 xyz: {}
+T.iso 2020-01-02 03:04:05 xyz: "ArgumentError: invalid xmlschema format: \"2020-01-02 03:04:05 xyz\""
+_parse 3-Feb-2001: {year: 2001, mon: 2, mday: 3}
+_parse nocomp 3-Feb-2001: {year: 2001, mon: 2, mday: 3}
+Time 3-Feb-2001: 2001-02-03 00:00:00 +0000
+iso 3-Feb-2001: {}
+T.iso 3-Feb-2001: "ArgumentError: invalid xmlschema format: \"3-Feb-2001\""
+_parse 3-feb-01: {year: 2001, mon: 2, mday: 3}
+_parse nocomp 3-feb-01: {year: 1, mon: 2, mday: 3}
+Time 3-feb-01: 2001-02-03 00:00:00 +0000
+iso 3-feb-01: {}
+T.iso 3-feb-01: "ArgumentError: invalid xmlschema format: \"3-feb-01\""
+_parse feb-3-2001: {year: 2001, mon: 2, mday: 3}
+_parse nocomp feb-3-2001: {year: 2001, mon: 2, mday: 3}
+Time feb-3-2001: 2001-02-03 00:00:00 +0000
+iso feb-3-2001: {}
+T.iso feb-3-2001: "ArgumentError: invalid xmlschema format: \"feb-3-2001\""
+_parse Feb-3: {mon: 2, mday: 3}
+_parse nocomp Feb-3: {mon: 2, mday: 3}
+Time Feb-3: 2024-02-03 00:00:00 +0000
+iso Feb-3: {}
+T.iso Feb-3: "ArgumentError: invalid xmlschema format: \"Feb-3\""
+_parse 2001-2-3T4:5:6: {hour: 4, min: 5, sec: 6, year: 2001, mon: 2, mday: 3}
+_parse nocomp 2001-2-3T4:5:6: {hour: 4, min: 5, sec: 6, year: 2001, mon: 2, mday: 3}
+Time 2001-2-3T4:5:6: 2001-02-03 04:05:06 +0000
+iso 2001-2-3T4:5:6: {}
+T.iso 2001-2-3T4:5:6: "ArgumentError: invalid xmlschema format: \"2001-2-3T4:5:6\""
+_parse 12h30m: {hour: 12, min: 30}
+_parse nocomp 12h30m: {hour: 12, min: 30}
+Time 12h30m: 2024-05-06 12:30:00 +0000
+iso 12h30m: {}
+T.iso 12h30m: "ArgumentError: invalid xmlschema format: \"12h30m\""
+_parse 12h: {hour: 12}
+_parse nocomp 12h: {hour: 12}
+Time 12h: 2024-05-06 12:00:00 +0000
+iso 12h: {}
+T.iso 12h: "ArgumentError: invalid xmlschema format: \"12h\""
+_parse 12h30m15s: {hour: 12, min: 30, sec: 15}
+_parse nocomp 12h30m15s: {hour: 12, min: 30, sec: 15}
+Time 12h30m15s: 2024-05-06 12:30:15 +0000
+iso 12h30m15s: {}
+T.iso 12h30m15s: "ArgumentError: invalid xmlschema format: \"12h30m15s\""
+_parse 3rd: {mday: 3}
+_parse nocomp 3rd: {mday: 3}
+Time 3rd: 2024-05-03 00:00:00 +0000
+iso 3rd: {}
+T.iso 3rd: "ArgumentError: invalid xmlschema format: \"3rd\""
+_parse 31: {mday: 31}
+_parse nocomp 31: {mday: 31}
+Time 31: 2024-05-31 00:00:00 +0000
+iso 31: {}
+T.iso 31: "ArgumentError: invalid xmlschema format: \"31\""
+_parse 2020-13-45: {year: 2020, mon: 13, mday: 45}
+_parse nocomp 2020-13-45: {year: 2020, mon: 13, mday: 45}
+Time 2020-13-45: "ArgumentError: argument out of range"
+iso 2020-13-45: {mday: 45, year: 2020, mon: 13}
+T.iso 2020-13-45: "ArgumentError: invalid xmlschema format: \"2020-13-45\""
+_parse : {}
+_parse nocomp : {}
+Time : "ArgumentError: no time information in \"\""
+iso : {}
+T.iso : "ArgumentError: invalid xmlschema format: \"\""
+_parse garbage: {}
+_parse nocomp garbage: {}
+Time garbage: "ArgumentError: no time information in \"garbage\""
+iso garbage: {}
+T.iso garbage: "ArgumentError: invalid xmlschema format: \"garbage\""
+_parse Thu Jan  1 00:00:00 UTC 1970: {wday: 4, zone: "UTC", hour: 0, min: 0, sec: 0, year: 1970, mon: 1, mday: 1, offset: 0}
+_parse nocomp Thu Jan  1 00:00:00 UTC 1970: {wday: 4, zone: "UTC", hour: 0, min: 0, sec: 0, year: 1970, mon: 1, mday: 1, offset: 0}
+Time Thu Jan  1 00:00:00 UTC 1970: 1970-01-01 00:00:00 UTC
+iso Thu Jan  1 00:00:00 UTC 1970: {}
+T.iso Thu Jan  1 00:00:00 UTC 1970: "ArgumentError: invalid xmlschema format: \"Thu Jan  1 00:00:00 UTC 1970\""
+_parse 1999-05-06T07:08:09.123456789+05:45: {zone: "+05:45", hour: 7, min: 8, sec: 9, sec_fraction: (123456789/1000000000), year: 1999, mon: 5, mday: 6, offset: 20700}
+_parse nocomp 1999-05-06T07:08:09.123456789+05:45: {zone: "+05:45", hour: 7, min: 8, sec: 9, sec_fraction: (123456789/1000000000), year: 1999, mon: 5, mday: 6, offset: 20700}
+Time 1999-05-06T07:08:09.123456789+05:45: 1999-05-06 07:08:09.123456789 +0545
+iso 1999-05-06T07:08:09.123456789+05:45: {mday: 6, year: 1999, mon: 5, hour: 7, min: 8, sec: 9, sec_fraction: (123456789/1000000000), zone: "+05:45", offset: 20700}
+T.iso 1999-05-06T07:08:09.123456789+05:45: 1999-05-06 07:08:09.123456789 +0545
+_parse [-5:EST]: {}
+_parse nocomp [-5:EST]: {}
+Time [-5:EST]: "ArgumentError: no time information in \"[-5:EST]\""
+iso [-5:EST]: {}
+T.iso [-5:EST]: "ArgumentError: invalid xmlschema format: \"[-5:EST]\""
+_parse 20000101120000[-5:EST]: {year: 2000, mon: 1, mday: 1, hour: 12, min: 0, sec: 0, zone: "EST", offset: -18000}
+_parse nocomp 20000101120000[-5:EST]: {year: 2000, mon: 1, mday: 1, hour: 12, min: 0, sec: 0, zone: "EST", offset: -18000}
+Time 20000101120000[-5:EST]: 2000-01-01 12:00:00 -0500
+iso 20000101120000[-5:EST]: {}
+T.iso 20000101120000[-5:EST]: "ArgumentError: invalid xmlschema format: \"20000101120000[-5:EST]\""
+_parse 20000101[+3]: {year: 2000, mon: 1, mday: 1, zone: "+3", offset: 10800}
+_parse nocomp 20000101[+3]: {year: 2000, mon: 1, mday: 1, zone: "+3", offset: 10800}
+Time 20000101[+3]: 2000-01-01 00:00:00 +0000
+iso 20000101[+3]: {}
+T.iso 20000101[+3]: "ArgumentError: invalid xmlschema format: \"20000101[+3]\""
+_parse 2000-12-31T23:59:60Z: {zone: "Z", hour: 23, min: 59, sec: 60, year: 2000, mon: 12, mday: 31, offset: 0}
+_parse nocomp 2000-12-31T23:59:60Z: {zone: "Z", hour: 23, min: 59, sec: 60, year: 2000, mon: 12, mday: 31, offset: 0}
+Time 2000-12-31T23:59:60Z: 2001-01-01 00:00:00 UTC
+iso 2000-12-31T23:59:60Z: {mday: 31, year: 2000, mon: 12, hour: 23, min: 59, sec: 60, zone: "Z", offset: 0}
+T.iso 2000-12-31T23:59:60Z: 2001-01-01 00:00:00 UTC
+_parse 1 12:00: {hour: 12, min: 0, mday: 1}
+_parse nocomp 1 12:00: {hour: 12, min: 0, mday: 1}
+Time 1 12:00: 2024-05-01 12:00:00 +0000
+iso 1 12:00: {}
+T.iso 1 12:00: "ArgumentError: invalid xmlschema format: \"1 12:00\""
+_parse 12:00 1: {hour: 12, min: 0, mday: 1}
+_parse nocomp 12:00 1: {hour: 12, min: 0, mday: 1}
+Time 12:00 1: 2024-05-01 12:00:00 +0000
+iso 12:00 1: {}
+T.iso 12:00 1: "ArgumentError: invalid xmlschema format: \"12:00 1\""
+_parse a1b2: {}
+_parse nocomp a1b2: {}
+Time a1b2: "ArgumentError: no time information in \"a1b2\""
+iso a1b2: {}
+T.iso a1b2: "ArgumentError: invalid xmlschema format: \"a1b2\""
+_parse 2/3: {mon: 2, mday: 3}
+_parse nocomp 2/3: {mon: 2, mday: 3}
+Time 2/3: 2024-02-03 00:00:00 +0000
+iso 2/3: {}
+T.iso 2/3: "ArgumentError: invalid xmlschema format: \"2/3\""
+_parse 2/3/4: {year: 2002, mon: 3, mday: 4}
+_parse nocomp 2/3/4: {year: 2, mon: 3, mday: 4}
+Time 2/3/4: 2002-03-04 00:00:00 +0000
+iso 2/3/4: {}
+T.iso 2/3/4: "ArgumentError: invalid xmlschema format: \"2/3/4\""
+_parse 12/31/99: {year: 2012, mon: 31, mday: 99}
+_parse nocomp 12/31/99: {year: 12, mon: 31, mday: 99}
+Time 12/31/99: "ArgumentError: argument out of range"
+iso 12/31/99: {}
+T.iso 12/31/99: "ArgumentError: invalid xmlschema format: \"12/31/99\""
+_parse 2011-01-01 1:2:3 p.m.: {hour: 13, min: 2, sec: 3, year: 2011, mon: 1, mday: 1}
+_parse nocomp 2011-01-01 1:2:3 p.m.: {hour: 13, min: 2, sec: 3, year: 2011, mon: 1, mday: 1}
+Time 2011-01-01 1:2:3 p.m.: 2011-01-01 13:02:03 +0000
+iso 2011-01-01 1:2:3 p.m.: {}
+T.iso 2011-01-01 1:2:3 p.m.: "ArgumentError: invalid xmlschema format: \"2011-01-01 1:2:3 p.m.\""
+_parse Fri Dec 25 2020 9PM: {wday: 5, hour: 21, year: 2020, mon: 12, mday: 25}
+_parse nocomp Fri Dec 25 2020 9PM: {wday: 5, hour: 21, year: 2020, mon: 12, mday: 25}
+Time Fri Dec 25 2020 9PM: 2020-12-25 21:00:00 +0000
+iso Fri Dec 25 2020 9PM: {}
+T.iso Fri Dec 25 2020 9PM: "ArgumentError: invalid xmlschema format: \"Fri Dec 25 2020 9PM\""
+_parse noon: {}
+_parse nocomp noon: {}
+Time noon: "ArgumentError: no time information in \"noon\""
+iso noon: {}
+T.iso noon: "ArgumentError: invalid xmlschema format: \"noon\""
+_parse 2020-01: {mon: 20, mday: 20, zone: "-01", offset: -3600}
+_parse nocomp 2020-01: {mon: 20, mday: 20, zone: "-01", offset: -3600}
+Time 2020-01: "ArgumentError: argument out of range"
+iso 2020-01: {year: 2020, mon: 1}
+T.iso 2020-01: "ArgumentError: invalid xmlschema format: \"2020-01\""
+_parse 2020-1: {mon: 20, mday: 20, zone: "-1", offset: -3600}
+_parse nocomp 2020-1: {mon: 20, mday: 20, zone: "-1", offset: -3600}
+Time 2020-1: "ArgumentError: argument out of range"
+iso 2020-1: {}
+T.iso 2020-1: "ArgumentError: invalid xmlschema format: \"2020-1\""
+_parse +2020-01-02: {year: 2020, mon: 1, mday: 2}
+_parse nocomp +2020-01-02: {year: 2020, mon: 1, mday: 2}
+Time +2020-01-02: 2020-01-02 00:00:00 +0000
+iso +2020-01-02: {mday: 2, year: 2020, mon: 1}
+T.iso +2020-01-02: "ArgumentError: invalid xmlschema format: \"+2020-01-02\""
+_parse 2020年1月2日: {mon: 20, mday: 20}
+_parse nocomp 2020年1月2日: {mon: 20, mday: 20}
+Time 2020年1月2日: "ArgumentError: argument out of range"
+iso 2020年1月2日: {}
+T.iso 2020年1月2日: "ArgumentError: invalid xmlschema format: \"2020年1月2日\""
+_parse 10.5.2020: {year: 2020, mon: 5, mday: 10}
+_parse nocomp 10.5.2020: {year: 2020, mon: 5, mday: 10}
+Time 10.5.2020: 2020-05-10 00:00:00 +0000
+iso 10.5.2020: {}
+T.iso 10.5.2020: "ArgumentError: invalid xmlschema format: \"10.5.2020\""
+_parse May: {mon: 5}
+_parse nocomp May: {mon: 5}
+Time May: 2024-05-01 00:00:00 +0000
+iso May: {}
+T.iso May: "ArgumentError: invalid xmlschema format: \"May\""
+_parse may 2020: {year: 2020, mon: 5}
+_parse nocomp may 2020: {year: 2020, mon: 5}
+Time may 2020: 2020-05-01 00:00:00 +0000
+iso may 2020: {}
+T.iso may 2020: "ArgumentError: invalid xmlschema format: \"may 2020\""
+_parse 2020 may: {year: 2020, mon: 5}
+_parse nocomp 2020 may: {year: 2020, mon: 5}
+Time 2020 may: 2020-05-01 00:00:00 +0000
+iso 2020 may: {}
+T.iso 2020 may: "ArgumentError: invalid xmlschema format: \"2020 may\""
+_parse sept 5 2020: {year: 2020, mon: 9, mday: 5}
+_parse nocomp sept 5 2020: {year: 2020, mon: 9, mday: 5}
+Time sept 5 2020: 2020-09-05 00:00:00 +0000
+iso sept 5 2020: {}
+T.iso sept 5 2020: "ArgumentError: invalid xmlschema format: \"sept 5 2020\""
+_parse 05 2020: {mday: 5, hour: 20, min: 20}
+_parse nocomp 05 2020: {mday: 5, hour: 20, min: 20}
+Time 05 2020: 2024-05-05 20:20:00 +0000
+iso 05 2020: {}
+T.iso 05 2020: "ArgumentError: invalid xmlschema format: \"05 2020\""
+Date 2020-01-02: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020-01-02: #<DateTime: 2020-01-02T00:00:00+00:00 ((2458851j,0s,0n),+0s,2299161j)>
+Date 2020/1/2: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020/1/2: #<DateTime: 2020-01-02T00:00:00+00:00 ((2458851j,0s,0n),+0s,2299161j)>
+Date 2020.1.2: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020.1.2: #<DateTime: 2020-01-02T00:00:00+00:00 ((2458851j,0s,0n),+0s,2299161j)>
+Date Sat, 28 Aug 2000 02:55:50 +0000: #<Date: 2000-08-28 ((2451785j,0s,0n),+0s,2299161j)>
+DateTime Sat, 28 Aug 2000 02:55:50 +0000: #<DateTime: 2000-08-28T02:55:50+00:00 ((2451785j,10550s,0n),+0s,2299161j)>
+Date 20200102: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 20200102: #<DateTime: 2020-01-02T00:00:00+00:00 ((2458851j,0s,0n),+0s,2299161j)>
+Date 20200102T030405: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 20200102T030405: #<DateTime: 2020-01-02T03:04:05+00:00 ((2458851j,11045s,0n),+0s,2299161j)>
+Date 20200102T030405Z: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 20200102T030405Z: #<DateTime: 2020-01-02T03:04:05+00:00 ((2458851j,11045s,0n),+0s,2299161j)>
+Date 20200102030405: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 20200102030405: #<DateTime: 2020-01-02T03:04:05+00:00 ((2458851j,11045s,0n),+0s,2299161j)>
+Date 2020-W05-3: #<Date: 2020-01-29 ((2458878j,0s,0n),+0s,2299161j)>
+DateTime 2020-W05-3: #<DateTime: 2020-01-29T00:00:00+00:00 ((2458878j,0s,0n),+0s,2299161j)>
+Date 2020W053: #<Date: 2020-01-29 ((2458878j,0s,0n),+0s,2299161j)>
+DateTime 2020W053: #<DateTime: 2020-01-29T00:00:00+00:00 ((2458878j,0s,0n),+0s,2299161j)>
+Date 2020-060: #<Date: 2020-02-29 ((2458909j,0s,0n),+0s,2299161j)>
+DateTime 2020-060: #<DateTime: 2020-02-29T00:00:00+00:00 ((2458909j,0s,0n),+0s,2299161j)>
+Date 2020060: #<Date: 2020-02-29 ((2458909j,0s,0n),+0s,2299161j)>
+DateTime 2020060: #<DateTime: 2020-02-29T00:00:00+00:00 ((2458909j,0s,0n),+0s,2299161j)>
+Date 2020-01-02 03:04:05 EST: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020-01-02 03:04:05 EST: #<DateTime: 2020-01-02T03:04:05-05:00 ((2458851j,29045s,0n),-18000s,2299161j)>
+Date 2020-01-02 03:04:05 PDT: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020-01-02 03:04:05 PDT: #<DateTime: 2020-01-02T03:04:05-07:00 ((2458851j,36245s,0n),-25200s,2299161j)>
+Date 2020-01-02 03:04:05 Eastern Standard Time: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020-01-02 03:04:05 Eastern Standard Time: #<DateTime: 2020-01-02T03:04:05-05:00 ((2458851j,29045s,0n),-18000s,2299161j)>
+Date 2020-01-02 03:04:05 eastern daylight time: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020-01-02 03:04:05 eastern daylight time: #<DateTime: 2020-01-02T03:04:05-04:00 ((2458851j,25445s,0n),-14400s,2299161j)>
+Date 2020-01-02 03:04:05 +9: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020-01-02 03:04:05 +9: #<DateTime: 2020-01-02T03:04:05+09:00 ((2458850j,65045s,0n),+32400s,2299161j)>
+Date 2020-01-02 03:04:05 GMT+3: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020-01-02 03:04:05 GMT+3: #<DateTime: 2020-01-02T03:04:05+03:00 ((2458851j,245s,0n),+10800s,2299161j)>
+Date 2020-01-02 03:04:05 UTC-03:30: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020-01-02 03:04:05 UTC-03:30: #<DateTime: 2020-01-02T03:04:05-03:30 ((2458851j,23645s,0n),-12600s,2299161j)>
+Date 2020-01-02 03:04:05 +05.5: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020-01-02 03:04:05 +05.5: #<DateTime: 2020-01-02T03:04:05+05:30 ((2458850j,77645s,0n),+19800s,2299161j)>
+Date 2020-01-02 03:04:05 xyz: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime 2020-01-02 03:04:05 xyz: #<DateTime: 2020-01-02T03:04:05+00:00 ((2458851j,11045s,0n),+0s,2299161j)>
+Date 2001-2-3T4:5:6: #<Date: 2001-02-03 ((2451944j,0s,0n),+0s,2299161j)>
+DateTime 2001-2-3T4:5:6: #<DateTime: 2001-02-03T04:05:06+00:00 ((2451944j,14706s,0n),+0s,2299161j)>
+Date 2020-13-45: "Date::Error: invalid date"
+DateTime 2020-13-45: "Date::Error: invalid date"
+Date 1999-05-06T07:08:09.123456789+05:45: #<Date: 1999-05-06 ((2451305j,0s,0n),+0s,2299161j)>
+DateTime 1999-05-06T07:08:09.123456789+05:45: #<DateTime: 1999-05-06T07:08:09+05:45 ((2451305j,4989s,123456789n),+20700s,2299161j)>
+Date 20000101120000[-5:EST]: #<Date: 2000-01-01 ((2451545j,0s,0n),+0s,2299161j)>
+DateTime 20000101120000[-5:EST]: #<DateTime: 2000-01-01T12:00:00-05:00 ((2451545j,61200s,0n),-18000s,2299161j)>
+Date 20000101[+3]: #<Date: 2000-01-01 ((2451545j,0s,0n),+0s,2299161j)>
+DateTime 20000101[+3]: #<DateTime: 2000-01-01T00:00:00+03:00 ((2451544j,75600s,0n),+10800s,2299161j)>
+Date 2000-12-31T23:59:60Z: #<Date: 2000-12-31 ((2451910j,0s,0n),+0s,2299161j)>
+DateTime 2000-12-31T23:59:60Z: #<DateTime: 2000-12-31T23:59:59+00:00 ((2451910j,86399s,0n),+0s,2299161j)>
+Date 2011-01-01 1:2:3 p.m.: #<Date: 2011-01-01 ((2455563j,0s,0n),+0s,2299161j)>
+DateTime 2011-01-01 1:2:3 p.m.: #<DateTime: 2011-01-01T13:02:03+00:00 ((2455563j,46923s,0n),+0s,2299161j)>
+Date 2020-01: "Date::Error: invalid date"
+DateTime 2020-01: "Date::Error: invalid date"
+Date +2020-01-02: #<Date: 2020-01-02 ((2458851j,0s,0n),+0s,2299161j)>
+DateTime +2020-01-02: #<DateTime: 2020-01-02T00:00:00+00:00 ((2458851j,0s,0n),+0s,2299161j)>
+Date 2020年1月2日: "Date::Error: invalid date"
+DateTime 2020年1月2日: "Date::Error: invalid date"
+1: 1994-11-06 08:49:37 UTC
+2: 2011-10-05 22:26:12 -0400
+3: 2000-10-31 10:11:00 +0000
+4: 2024-12-25 00:00:00 +0000
+5: 2020-09-13 12:26:40 +0000
+6: "ArgumentError: invalid date or strptime format - 'x' '%Y'"
+7: -18000
+#==#
+re: [true, true, true, 1, true, true, true, true, true, true, true]
+rat: [true, true, true, 1, true, true, true, true, true, true, true]
+cx: [true, true, true, 1, true, true, true, true, true, true, true]
+big: [true, true, true, 1, true, true, true, true, true, true, true]
+rng: [true, true, true, 1, true, true, true, true, true, true, true]
+frng: [true, true, true, 1, true, true, true, true, true, true, true]
+srng: [true, true, true, 1, true, true, true, true, true, true, true]
+ar: [true, true, true, 1, true, true, true, true, true, true, true]
+h: [true, true, true, 1, true, true, true, true, true, true, true]
+set: [true, true, true, 1, true, true, true, true, true, true, true]
+st: [true, true, true, 1, true, true, true, true, true, true, true]
+m: [true, true, true, 1, true, true, true, true, true, true, true]
+um: [true, true, true, 1, true, true, true, true, true, true, true]
+e: [true, true, true, 1, true, true, true, true, true, true, true]
+lz: [true, true, true, 1, true, true, true, true, true, true, true]
+fib: [true, true, true, 1, true, true, true, true, true, true, true]
+o: [true, true, true, 1, true, true, true, true, true, true, true]
+dt: [true, true, true, 1, true, true, true, true, true, true, true]
+d: [true, true, true, 1, true, true, true, true, true, true, true]
+tm: [true, true, true, 1, true, true, true, true, true, true, true]
+1: 1
+2: 1
+3: [nil, [[1, 2]], true, 1, 1, [[1, 2]]]
+4: [[1, 9], {[1, 9] => :x}]
+5: {[1] => :b}
+6: true
+7: [Set[[1, 2]], false, true]

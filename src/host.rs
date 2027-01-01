@@ -656,13 +656,8 @@ pub enum RObj {
     Date {
         days: i64,
     },
-    /// A `DateTime`, stored as seconds since the Unix epoch (UTC, like `Time`),
-    /// but with `Date`-style arithmetic (by day) and an ISO8601 `inspect`. Uses
-    /// the same proleptic-Gregorian calendar; there is no tz database, so it is
-    /// UTC-only (`%z` → `+0000`, `%Z` → `UTC`, `to_s` offset always `+00:00`).
-    DateTime {
-        secs: f64,
-    },
+    /// A `DateTime`: an exact instant plus the offset it is viewed at.
+    DateTime(crate::date_core::DateTime),
     /// A `SQLite3::Database` handle. Holds only an index into
     /// `RubyHost.db_handles`; the underlying `rusqlite::Connection` is neither
     /// `Clone` nor storable inline in this `#[derive(Clone)]` enum, so it lives
@@ -745,6 +740,7 @@ pub enum MarshalView {
     },
     /// A `Date`, by its Julian Day Number.
     Date(i64),
+    DateTime(crate::date_core::DateTime),
     /// A value Marshal has no representation for here, by class name.
     Other(String),
 }
@@ -1373,6 +1369,31 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The heap index of the object an [`RKey::Heap`] was made from. It takes no
+/// part in comparing or hashing the key.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyObj(u32);
+
+impl PartialEq for KeyObj {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for KeyObj {}
+impl std::hash::Hash for KeyObj {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+impl PartialOrd for KeyObj {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for KeyObj {
+    fn cmp(&self, _: &Self) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+}
+
 /// A hashable Ruby value used as a Hash key. `Ord` is derived purely to give
 /// the order-independent containers (`Hash`, `Set`) a canonical element order
 /// to sort into; it is not a Ruby-visible ordering.
@@ -1430,6 +1451,10 @@ pub enum RKey {
     /// is in `compare_by_identity` mode so distinct-but-equal objects (two `[1]`
     /// arrays, two `"ab"` strings) hash as separate keys.
     Identity(u32),
+    /// A heap object used as a key: the key it compares and hashes by, and the
+    /// object itself, which is what the Hash hands back (`h.keys.first.equal?(k)`).
+    /// Strings are not wrapped: a String key is a frozen copy in Ruby too.
+    Heap(Box<RKey>, KeyObj),
     /// The stand-in for a container that reaches itself. `[1, a].hash` where
     /// `a` is that very array cannot key its own elements, and MRI still answers
     /// a finite Integer; keying the re-entry as this constant terminates the
@@ -3206,6 +3231,26 @@ impl RubyHost {
             *by_identity = true;
         }
     }
+    /// `Hash#rehash`: file every entry under the key its object has now.
+    pub fn rehash(&mut self, v: &Value) {
+        let Some(RObj::Hash { map, .. }) = self.obj(v) else {
+            return;
+        };
+        let entries: Vec<(RKey, Value)> = map.iter().map(|(k, x)| (k.clone(), x.clone())).collect();
+        let mut fresh = IndexMap::default();
+        for (k, x) in entries {
+            let key = match &k {
+                RKey::Heap(_, KeyObj(i)) => self.hash_key(v, &Value::Obj(*i)),
+                _ => k,
+            };
+            // Two keys that became equal keep the first key and the last value,
+            // as `st_insert` does.
+            fresh.insert(key, x);
+        }
+        if let Some(RObj::Hash { map, .. }) = self.obj_mut(v) {
+            *map = fresh;
+        }
+    }
     /// The key a `compare_by_identity` hash files `v` under: the heap object
     /// itself, except for values that are unique by value anyway (immediates
     /// and Symbols), which keep their ordinary key.
@@ -3232,8 +3277,9 @@ impl RubyHost {
         match self.obj(v) {
             // A Time keys by its instant (`Time#hash`/`#eql?`), not identity.
             Some(RObj::Time(_)) => true,
-            // A Date keys by its day (`Date#hash`/`#eql?`).
-            Some(RObj::Date { .. }) => true,
+            // A Date keys by its day (`Date#hash`/`#eql?`), a Method by what it
+            // is bound to.
+            Some(RObj::Date { .. } | RObj::DateTime(_) | RObj::Method { .. }) => true,
             Some(RObj::Object { class, .. }) if !self.is_struct_class(class) => {
                 self.find_method_owner(class, "hash").is_some()
                     || self.find_define_method(class, "hash").is_some()
@@ -4076,6 +4122,7 @@ impl RubyHost {
                 excl: exclusive,
             },
             RObj::Date { days } => MarshalView::Date(days + UNIX_EPOCH_JDN),
+            RObj::DateTime(dt) => MarshalView::DateTime(dt),
             RObj::Rational(r) => MarshalView::Rational(r),
             RObj::Complex { re, im } => MarshalView::Complex(re, im),
             RObj::Regexp { source, flags, .. } => MarshalView::Regexp {
@@ -4101,36 +4148,25 @@ impl RubyHost {
             _ => MarshalView::Other(self.class_of(v)),
         }
     }
-    /// Build a `DateTime` from seconds since the Unix epoch (UTC).
-    pub fn new_datetime(&mut self, secs: f64) -> Value {
-        self.alloc(RObj::DateTime { secs })
+    pub fn new_datetime(&mut self, dt: crate::date_core::DateTime) -> Value {
+        self.alloc(RObj::DateTime(dt))
     }
-    /// The epoch seconds of a `DateTime`, if `v` is one.
-    pub fn datetime_secs(&self, v: &Value) -> Option<f64> {
+    pub fn as_datetime(&self, v: &Value) -> Option<crate::date_core::DateTime> {
         match self.obj(v) {
-            Some(RObj::DateTime { secs }) => Some(*secs),
+            Some(RObj::DateTime(dt)) => Some(dt.clone()),
             _ => None,
         }
     }
-    /// `DateTime#to_s` / `#iso8601`: `YYYY-MM-DDTHH:MM:SS+00:00` (UTC-only).
-    pub fn datetime_to_s(&self, secs: f64) -> String {
-        let (y, mo, d, hh, mi, ss, _, _, _) = self.time_fields(secs);
-        format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mi:02}:{ss:02}+00:00")
-    }
-    /// `DateTime#inspect`: the ISO8601 form plus the Julian Day Number, the
-    /// seconds-since-midnight, and the nanosecond fraction, matching MRI.
-    pub fn datetime_inspect(&self, secs: f64) -> String {
-        let (_, _, _, hh, mi, ss, _, _, frac) = self.time_fields(secs);
-        let day = (secs / 86_400.0).floor() as i64;
-        let sod = hh * 3600 + mi * 60 + ss;
-        let nsec = (frac * 1e9).round() as i64;
-        format!(
-            "#<DateTime: {} (({}j,{}s,{}n),+0s,2299161j)>",
-            self.datetime_to_s(secs),
-            day + UNIX_EPOCH_JDN,
-            sod,
-            nsec
-        )
+    /// The instant a `Date` (its midnight, UTC) or a `DateTime` names, in epoch
+    /// seconds: what the two compare and subtract by.
+    pub fn date_instant(&self, v: &Value) -> Option<num_rational::BigRational> {
+        match self.obj(v)? {
+            RObj::Date { days } => Some(num_rational::BigRational::from_integer(
+                (days * 86_400).into(),
+            )),
+            RObj::DateTime(dt) => Some(dt.secs.clone()),
+            _ => None,
+        }
     }
     /// The `(real, imaginary)` parts of a complex number, if `v` is one.
     pub fn complex_parts(&self, v: &Value) -> Option<(Value, Value)> {
@@ -10215,7 +10251,7 @@ impl RubyHost {
                     self.to_s(&hi)
                 ),
                 Some(RObj::Date { days }) => self.date_to_s(days),
-                Some(RObj::DateTime { secs }) => self.datetime_to_s(secs),
+                Some(RObj::DateTime(dt)) => dt.to_s(),
                 Some(RObj::Db { .. }) => "#<SQLite3::Database>".to_string(),
                 // `Fiddle::Pointer#to_s` reads the pointed-to memory as a C
                 // string (matching MRI); the library/function handles render a
@@ -10565,7 +10601,7 @@ impl RubyHost {
                 // `Time#inspect` shows a fractional second (unlike `#to_s`).
                 Some(RObj::Time(t)) => t.inspect(),
                 Some(RObj::Date { days }) => self.date_inspect(days),
-                Some(RObj::DateTime { secs }) => self.datetime_inspect(secs),
+                Some(RObj::DateTime(dt)) => dt.inspect(),
                 Some(RObj::Db { .. }) => "#<SQLite3::Database>".to_string(),
                 Some(RObj::FiddleHandle { id }) => format!("#<Fiddle::Handle id={id}>"),
                 Some(RObj::FiddleFunc { addr, .. }) => {
@@ -10822,7 +10858,7 @@ impl RubyHost {
                 if *excl { "..." } else { ".." },
                 self.key_inspect(hi)
             ),
-            RKey::Identity(i) => self.inspect(&Value::Obj(*i)),
+            RKey::Identity(i) | RKey::Heap(_, KeyObj(i)) => self.inspect(&Value::Obj(*i)),
             // Hash/Set/BigInt/Rational/Complex keys have no shorthand rendering
             // of their own — rebuild the value and use the one `inspect`.
             k @ (RKey::Hash(_)
@@ -10868,7 +10904,7 @@ impl RubyHost {
                     .unwrap_or("IO"),
                 Some(RObj::Time { .. }) => "Time",
                 Some(RObj::Date { .. }) => "Date",
-                Some(RObj::DateTime { .. }) => "DateTime",
+                Some(RObj::DateTime(_)) => "DateTime",
                 Some(RObj::Db { .. }) => "SQLite3::Database",
                 Some(RObj::FiddleHandle { .. }) => "Fiddle::Handle",
                 Some(RObj::FiddleFunc { .. }) => "Fiddle::Function",
@@ -10925,16 +10961,23 @@ impl RubyHost {
             t.secs.hash(&mut hasher);
             return hasher.finish() as i64;
         }
-        if let Some(RObj::Date { days }) = self.obj(v) {
+        if let Some(instant) = self.date_instant(v) {
             "Date".hash(&mut hasher);
-            days.hash(&mut hasher);
+            instant.hash(&mut hasher);
             return hasher.finish() as i64;
         }
         self.to_key(v).hash(&mut hasher);
         hasher.finish() as i64
     }
     fn to_key(&self, v: &Value) -> RKey {
-        self.to_key_seen(v, &mut Vec::new())
+        let key = self.to_key_seen(v, &mut Vec::new());
+        match (v, &key) {
+            (_, RKey::Str(_) | RKey::ByteStr(..) | RKey::Sym(_) | RKey::Class(_)) => key,
+            // An object without a representative is its own identity already.
+            (Value::Obj(id), RKey::Identity(_)) if !self.user_key_canon.contains_key(id) => key,
+            (Value::Obj(id), _) => RKey::Heap(Box::new(key), KeyObj(*id)),
+            _ => key,
+        }
     }
 
     /// `to_key`, carrying the stack of container heap ids already being keyed.
@@ -11053,19 +11096,14 @@ impl RubyHost {
                 Some(RObj::Regexp { source, flags, .. }) => {
                     RKey::Regexp(source.clone(), regex_option_bits(flags))
                 }
-                // A plain object hashes by IDENTITY (`Object#hash`/`#eql?`), and
-                // its key must hand the object itself back: keyed as its debug
-                // string, `{obj => 1}.keys.first` answered the String "Obj(93)",
-                // `p` printed that string, and a same-spelled String key collided.
-                Some(
-                    RObj::Object { .. } | RObj::Proc { .. } | RObj::Time(_) | RObj::Date { .. },
-                ) => match v {
+                // Any other object hashes by IDENTITY (`Object#hash`/`#eql?`), or by
+                // the representative `canon_user_keys` bound it to.
+                _ => match v {
                     Value::Obj(id) => {
                         RKey::Identity(self.user_key_canon.get(id).copied().unwrap_or(*id))
                     }
                     _ => RKey::Nil,
                 },
-                _ => RKey::Str(format!("{v:?}")),
             },
             _ => RKey::Nil,
         }
@@ -11138,7 +11176,7 @@ impl RubyHost {
                 // rejects it now there is no Regexp to answer with.
                 self.new_regex(source, &flags).unwrap_or(Value::Undef)
             }
-            RKey::Identity(i) => Value::Obj(*i),
+            RKey::Identity(i) | RKey::Heap(_, KeyObj(i)) => Value::Obj(*i),
             // A recursive container's key has no standalone value to rebuild;
             // the container it stands for is reachable from the outer key.
             RKey::Recursive => Value::Undef,
@@ -11572,36 +11610,18 @@ impl RubyHost {
                 _ => {}
             }
         }
-        // `DateTime` arithmetic (by day, like `Date`, but keeping the time of
-        // day). `DateTime - DateTime` is the Rational number of days between
-        // them; `DateTime ± Numeric` shifts by that many days and stays a
-        // `DateTime`. Comparisons order by epoch seconds.
-        if let Some(sa) = self.datetime_secs(a) {
-            let num_f = |v: &Value| match v {
-                Value::Int(n) => Some(*n as f64),
-                Value::Float(f) => Some(*f),
-                _ => None,
-            };
+        // `DateTime` arithmetic and the mixed `Date` / `DateTime` pairs.
+        if self.as_datetime(a).is_some()
+            || (self.date_days(a).is_some() && self.as_datetime(b).is_some())
+        {
             match op {
-                Sub => {
-                    if let Some(sb) = self.datetime_secs(b) {
-                        let numer = num_bigint::BigInt::from((sa - sb).round() as i64);
-                        let r =
-                            num_rational::BigRational::new(numer, num_bigint::BigInt::from(86_400));
-                        return Ok(self.new_rational(r));
-                    }
-                    if let Some(n) = num_f(b) {
-                        return Ok(self.new_datetime(sa - n * 86_400.0));
-                    }
-                }
-                Add => {
-                    if let Some(n) = num_f(b) {
-                        return Ok(self.new_datetime(sa + n * 86_400.0));
-                    }
+                Sub | Add => {
+                    let name = if matches!(op, Sub) { "-" } else { "+" };
+                    return crate::builtins::dispatch(a, name, std::slice::from_ref(b), None);
                 }
                 Lt | Gt | Le | Ge => {
-                    if let Some(sb) = self.datetime_secs(b) {
-                        return Ok(Value::Bool(cmp_ord(op, sa.total_cmp(&sb))));
+                    if let (Some(x), Some(y)) = (self.date_instant(a), self.date_instant(b)) {
+                        return Ok(Value::Bool(cmp_ord(op, x.cmp(&y))));
                     }
                 }
                 _ => {}
@@ -12213,8 +12233,10 @@ impl RubyHost {
                     (Some(RObj::Time(x)), Some(RObj::Time(y))) => x.secs == y.secs,
                     // Two Dates are equal when they name the same day.
                     (Some(RObj::Date { days: x }), Some(RObj::Date { days: y })) => x == y,
-                    // Two DateTimes are equal when they name the same instant.
-                    (Some(RObj::DateTime { secs: x }), Some(RObj::DateTime { secs: y })) => x == y,
+                    // A DateTime equals a Date or DateTime naming the same instant.
+                    (Some(RObj::DateTime(_)), _) | (_, Some(RObj::DateTime(_))) => {
+                        self.date_instant(a) == self.date_instant(b)
+                    }
                     // Two struct instances are equal when they share a class and
                     // all their members compare equal.
                     (

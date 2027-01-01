@@ -9553,3 +9553,42 @@ p JSON::Parser.new('{"a":1}', symbolize_names: true).parse, JSON::Parser, JSON::
 #==#
 require "prime"
 p Prime.each(10).to_a, Prime.lazy.first(2), Prime.first(3), Prime.lazy.select { |x| x % 4 == 1 }.first(3), Prime.each.first(2); class Up; class << self; include Enumerable; def each; i = 0; loop { yield i += 1 }; end; end; end; p Up.lazy.map { |x| x * 2 }.first(3), Up.first(2), Up.find { |x| x > 4 }
+#==#
+require "date"; require "time"
+D1=Date.new(2024,2,29); DT=DateTime.new(2024,2,29,12,30,15.5,"+09:00")
+def t(n); r = begin; yield; rescue Exception => e; "#{e.class}: #{e.message}"; end; puts "#{n}: #{r.inspect}"; end
+t(1){ D1===DateTime.new(2024,2,29,12) }; t(2){ D1==DateTime.new(2024,2,29) }; t(3){ D1<DT }; t(4){ DT-D1 }; t(5){ D1-DT }; t(6){ [DT,D1].min }
+t(7){ [DT,DT.to_s,DT.offset,DT.zone,DT.hour,DT.sec_fraction,DT.ajd,DT.amjd,DT.jd,DT.mjd,DT.day_fraction] }
+t(8){ [DT.iso8601(3),DT.rfc3339,DT.xmlschema(2),DT.httpdate,DT.rfc2822,DT.jisx0301(1),DT.ctime,DT.strftime,DT.strftime("%Z %z %s %L %Q %F")] }
+t(9){ [DT.new_offset,DT.new_offset("-05:00"),DT.new_offset(Rational(1,24))] }
+t(10){ [DT+1,DT+0.5,DT+Rational(1,86400),DT>>1,DT<<1,DT.next_year,DT.prev_day(3),DT.next_month(12)] }
+t(11){ [DT.to_time,DT.to_date,DT.to_datetime.equal?(DT),DT.cweek,DT.cwyear,DT.yday,DT.saturday?,DT.leap?,DT.julian?] }
+t(12){ DT.deconstruct_keys([:year,:hour,:zone,:foo]) }; t(13){ D1.deconstruct_keys(nil) }; t(14){ DT.deconstruct_keys(nil) }
+t(15){ DateTime.parse("2020-01-02T03:04:05.123+09:00") }; t(16){ DateTime.parse("10:20") .hour}; t(17){ DateTime.parse("junk") }; t(18){ DateTime.new(2020,1,1,25) }; t(19){ DateTime.new(2020,1,1,24) }; t(20){ DateTime.new(2020,1,1,-1,-1,-1) }
+t(21){ DateTime.strptime("2001-02-03T04:05:06+07:00","%Y-%m-%dT%H:%M:%S%z") }; t(22){ DateTime.strptime("-1","%s") }; t(23){ DateTime.strptime("2001-02-03 x","%Y-%m-%d") }; t(24){ Date.strptime("2001-02-03 x","%Y-%m-%d") }
+t(25){ DateTime.iso8601("20200102T030405Z") }; t(26){ DateTime.httpdate("Sat, 3 Feb 2001 00:00:00 GMT") }; t(27){ DateTime.httpdate("Sat, 03 Feb 2001 00:00:00 GMT") }; t(28){ DateTime.rfc2822("Sat, 3 Feb 2001 00:00:00 +0700") }; t(29){ DateTime.jisx0301("H13.02.03T04:05:06+07:00") }; t(30){ DateTime.rfc3339("2001-02-03T04:05:06.5-07:00") }
+t(31){ Time.at(0,in:"+02:00").to_datetime }; t(32){ Time.utc(2020,1,2).to_date }; t(33){ x=Time.utc(2020); x.to_time.equal?(x) }
+t(34){ DateTime.new(2001,2,3).step(DateTime.new(2001,2,4),Rational(1,2)).to_a }; t(35){ DT.upto(DT+2).map(&:mday) }; t(36){ DT.foo }; t(37){ DT<=>nil }; t(38){ DT==DT.new_offset(0) }; t(39){ DT.eql?(DT.dup) }; t(40){ {DT=>1}[DT.dup] }
+t(41){ DT+"a" }; t(42){ DateTime.new(2020,1,1,0,0,Rational(1,3)) }; t(43){ DateTime.ordinal(2020,60,1) }; t(44){ DateTime.commercial(2020,5,1,2,3) }; t(45){ DateTime.jd(2459000,6) }; t(46){ DateTime.new(2020,1,1,0,0,0,"xx") }
+t(47){ Marshal.load(Marshal.dump(DT)) }; t(48){ Date._parse("x"*200) }; t(49){ Date.parse(nil) }; t(50){ Date._iso8601(nil) }; t(51){ Date._parse("a"*200,limit:nil) }; t(52){ Date.parse("2020-02-30") }; t(53){ Date._rfc3339("2001-02-03T04:05:06+07:00") }; t(54){ Date._xmlschema("--02-03") }; t(55){ Date._xmlschema("10:20:30.5Z") }; t(56){ Date._httpdate("Saturday, 03-Feb-01 00:00:00 GMT") }; t(57){ Date._httpdate("Sat Feb  3 00:00:00 2001") }; t(58){ Date._jisx0301("H13.02.03") }
+#==#
+require 'date'; require 'time'; ENV["TZ"] = "UTC"
+ds = ["2020-01-02","2020/1/2","1/2/2020","2020.1.2","3 Mar 2021","Mar 3 2021","March 3, 2021","3rd March 2021","Sat Aug 28 02:55:00 2000","Sat, 28 Aug 2000 02:55:50 +0000","20200102","20200102T030405","20200102T030405Z","20200102030405","2020-W05-3","2020W053","2020-060","2020060","H31.04.30","R2.1.2","10:20","10:20:30.25","10pm","10:20 am","3am Mar 3","Jan","Jan 5","5 Jan","'99 Jan 5","Jan 5 '99","99-01-02","1-2-3","12-25","--12-25","-w-3","Monday","mon","tue 10:00","2020-01-02 03:04:05 EST","2020-01-02 03:04:05 PDT","2020-01-02 03:04:05 Eastern Standard Time","2020-01-02 03:04:05 eastern daylight time","2020-01-02 03:04:05 +9","2020-01-02 03:04:05 GMT+3","2020-01-02 03:04:05 UTC-03:30","2020-01-02 03:04:05 +05.5","2020-01-02 03:04:05 xyz","3-Feb-2001","3-feb-01","feb-3-2001","Feb-3","2001-2-3T4:5:6","12h30m","12h","12h30m15s","3rd","31","2020-13-45","","garbage","Thu Jan  1 00:00:00 UTC 1970","1999-05-06T07:08:09.123456789+05:45","[-5:EST]","20000101120000[-5:EST]","20000101[+3]","2000-12-31T23:59:60Z","1 12:00","12:00 1","a1b2","2/3","2/3/4","12/31/99","2011-01-01 1:2:3 p.m.","Fri Dec 25 2020 9PM","noon","2020-01","2020-1","+2020-01-02","2020年1月2日","10.5.2020","May","may 2020","2020 may","sept 5 2020","05 2020"]
+def t(n); r = begin; yield; rescue Exception => e; "#{e.class}: #{e.message}"; end; puts "#{n}: #{r.inspect}"; end
+now = Time.new(2024,5,6,7,8,9)
+ds.each{|s| t("_parse #{s}"){Date._parse(s)}; t("_parse nocomp #{s}"){Date._parse(s,false)}; t("Time #{s}"){ Time.parse(s,now) }; t("iso #{s}"){ Date._iso8601(s)}; t("T.iso #{s}"){ Time.iso8601(s) } }
+ds.grep(/\d{4}.*\d.*\d/).each{|s| t("Date #{s}"){Date.parse(s)}; t("DateTime #{s}"){DateTime.parse(s)} }
+t(1){Time.httpdate("Sun, 06 Nov 1994 08:49:37 GMT")}; t(2){Time.rfc2822("Wed, 05 Oct 2011 22:26:12 -0400")}; t(3){Time.strptime("2000-10-31 10:11","%Y-%m-%d %H:%M")}; t(4){Time.strptime("12/25","%m/%d",now)}; t(5){Time.strptime("1600000000","%s")}; t(6){Time.strptime("x","%Y")}; t(7){Time.zone_offset("EST")}
+#==#
+require "date"
+def t(n) = puts("#{n}: #{yield.inspect}")
+{re: /a/, rat: 1r, cx: 1i, big: 2**80, rng: (1..2), frng: (1.0..2), srng: ("a".."b"), ar: [1, [2]], h: {a: {b: 1}}, set: Set[1], st: Struct.new(:a).new(1), m: 5.method(:+), um: String.instance_method(:upcase), e: [1].each, lz: [1].lazy, fib: Fiber.new {}, o: Object.new, dt: DateTime.new(2020), d: Date.new(2020), tm: Time.at(0)}.each do |n, v|
+  h = {v => 1}
+  t(n) { [h.keys[0].equal?(v), h.to_a[0][0].equal?(v), h.key(1).equal?(v), h[v], h.key?(v), h.invert[1].equal?(v), Set[v].first.equal?(v), [v, v].uniq[0].equal?(v), [v].group_by(&:itself).keys[0].equal?(v), [v].tally.keys[0].equal?(v), h.keys[0].class == v.class] }
+end
+t(1) { {5.method(:+) => 1}[5.method(:+)] }; t(2) { {DateTime.new(2020) => 1}[DateTime.new(2020)] }
+t(3) { a = [1]; h = {a => 1}; a << 2; [h[a], h.keys, h.rehash.equal?(h), h[a], h[[1, 2]], h.keys] }
+t(4) { a = [1]; h = {a => :x}; h.keys.first << 9; [a, h] }
+t(5) { a = [1]; b = [2]; h = {a => :a, b => :b}; b.replace([1]); h.rehash }
+t(6) { a = "k".dup; h = {[a] => 1}; h.keys[0][0].equal?(a) }
+t(7) { s = Set[[1]]; x = s.first; x << 2; [s, s.include?([1, 2]), s.reset.include?([1, 2])] }

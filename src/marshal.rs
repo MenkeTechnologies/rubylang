@@ -480,6 +480,12 @@ impl Dumper {
                 self.class(TYPE_USRMARSHAL, "Date")?;
                 self.object(&arr, limit)?;
             }
+            MarshalView::DateTime(dt) => {
+                let parts = crate::builtins::datetime_marshal_parts(&dt);
+                let arr = with_host(|h| h.new_array(parts));
+                self.class(TYPE_USRMARSHAL, "DateTime")?;
+                self.object(&arr, limit)?;
+            }
             MarshalView::Complex(re, im) => {
                 let pair = with_host(|h| h.new_array(vec![re, im]));
                 self.class(TYPE_USRMARSHAL, "Complex")?;
@@ -907,7 +913,7 @@ impl Loader<'_> {
             TYPE_USRMARSHAL => {
                 let path = self.symbol()?;
                 let cls = self.class_ref(&path)?;
-                if path == "Date" {
+                if path == "Date" || path == "DateTime" {
                     let idx = self.prepare();
                     let data = self.object()?;
                     let parts = with_host(|h| h.as_array(&data)).unwrap_or_default();
@@ -917,7 +923,11 @@ impl Loader<'_> {
                         return Err(raise_exc("TypeError", "expected an array"));
                     };
                     let jd = crate::date_core::encode_jd(nth, rjd);
-                    let v = with_host(|h| h.new_date(jd - crate::host::UNIX_EPOCH_JDN));
+                    let v = if path == "Date" {
+                        with_host(|h| h.new_date(jd - crate::host::UNIX_EPOCH_JDN))
+                    } else {
+                        crate::builtins::datetime_from_marshal(jd, &parts)
+                    };
                     self.entries[idx] = v.clone();
                     return self.leave(v);
                 }
