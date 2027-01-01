@@ -1595,7 +1595,13 @@ fn b_mkstr(vm: &mut VM, argc: u8) -> Value {
         .iter()
         .any(|p| with_host(|h| h.as_str(p).is_some() && h.string_encoding(p).is_some()))
     {
+        // A lone ASCII part is the literal's own UTF-8 text.
+        let lone = matches!(&parts[..], [p] if with_host(|h| h.string_ascii_only(p)));
         return match join_string_bytes(&parts) {
+            Ok(v) if lone => {
+                with_host(|h| h.clear_string_encoding(&v));
+                v
+            }
             Ok(v) => v,
             Err(e) => abort(vm, e),
         };
@@ -2690,8 +2696,9 @@ fn check_builtin_arity(
     if fits(given) {
         return Ok(());
     }
-    // The keyword-hash leniency: retry without the trailing Hash.
-    if keywords
+    // The keyword-hash leniency: retry without the trailing Hash. `encode`
+    // ignores a keyword it does not know, which is how the table tells them.
+    if (keywords || matches!(name, "encode" | "encode!"))
         && given > 0
         && with_host(|h| h.as_hash(args.last().unwrap()).is_some())
         && fits(given - 1)
@@ -7391,10 +7398,24 @@ pub(crate) fn dispatch_object_native(
                 (None, false) => Ok(Value::Undef),
             }
         }
-        "result" | "path" | "reason" | "exit_value" | "errno" | "destination_encoding"
+        "result"
+        | "path"
+        | "reason"
+        | "exit_value"
+        | "errno"
+        | "error_char"
+        | "error_bytes"
+        | "readagain_bytes"
+        | "source_encoding"
+        | "source_encoding_name"
+        | "destination_encoding"
+        | "destination_encoding_name"
             if with_host(|h| h.is_exception_class(cls)) =>
         {
             Ok(with_host(|h| h.ivar_of(recv, name)))
+        }
+        "incomplete_input?" if cls == "Encoding::InvalidByteSequenceError" => {
+            Ok(with_host(|h| h.ivar_of(recv, "incomplete_input")))
         }
         // `UncaughtThrowError#tag` / `#value`. Gated on the class rather than
         // joined to the list above: `value` is a name any exception could
@@ -9589,20 +9610,24 @@ fn dispatch_number(
                 nm => arg_str(&nm),
             };
             let enc = normalize_encoding_name(&raw).unwrap_or_default();
-            let limit = if enc == "UTF-8" { 0x10_ffff } else { 0xff };
+            let limit = if enc == "UTF-8" {
+                0x10_ffff
+            } else {
+                0xffff_ffff
+            };
             if !(0..=limit).contains(&n) {
                 return Err(raise_exc("RangeError", &format!("{n} out of char range")));
             }
             let invalid =
                 |e: &str| raise_exc("RangeError", &format!("invalid codepoint 0x{n:X} in {e}"));
             let out = match enc.as_str() {
-                "UTF-8" => match char::from_u32(n as u32) {
+                "UTF-8" => match u32::try_from(n).ok().and_then(char::from_u32) {
                     Some(c) => Ok(new_str(c.to_string())),
                     None => Err(invalid("UTF-8")),
                 },
                 e @ ("US-ASCII" | "ASCII-8BIT") => {
-                    if e == "US-ASCII" && n > 0x7f {
-                        return Err(invalid("US-ASCII"));
+                    if n > if e == "US-ASCII" { 0x7f } else { 0xff } {
+                        return Err(invalid(e));
                     }
                     let s = new_str((n as u8 as char).to_string());
                     let tag = if e == "US-ASCII" {
@@ -9613,7 +9638,7 @@ fn dispatch_number(
                     with_host(|h| h.set_string_encoding(&s, tag));
                     Ok(s)
                 }
-                _ => dispatch_number(recv, "chr", &[], None),
+                _ => encode::chr(n, &enc),
             };
             out
         }
@@ -10717,6 +10742,7 @@ extern "C" {
 
 // ---- String ---------------------------------------------------------------
 
+mod encode;
 mod tr_table;
 mod utf8_bytes;
 
@@ -10800,6 +10826,14 @@ fn dispatch_string(
 ) -> Result<Value, String> {
     if let Some(args) = int_index_args(name, args) {
         return dispatch_string(recv, name, &args, block);
+    }
+    if matches!(name, "encode" | "encode!") {
+        return encode::encode(recv, name, args);
+    }
+    if with_host(|h| h.any_tagged_strings()) {
+        if let Some(r) = encode::dispatch_encoded(recv, name, args, block.as_ref()) {
+            return r;
+        }
     }
     // The character-selector methods read every encoding's bytes alike.
     if let Some(r) = tr_table::dispatch(recv, name, args) {
@@ -10886,22 +10920,41 @@ fn dispatch_string_tagged(
     Ok(out)
 }
 
-/// The parts of an interpolated literal joined as BYTES and labelled the way
-/// `+` labels a concatenation: by the encoding of the parts holding non-ASCII
-/// (UTF-8 when none does), an `Encoding::CompatibilityError` when two of them
+/// The parts of an interpolated literal or an `Array#join` joined as BYTES
+/// (`rb_str_concat_literals`) and labelled the way `+` labels a concatenation:
+/// by the encoding of the parts holding non-ASCII, by the first part that is not
+/// US-ASCII when none does, an `Encoding::CompatibilityError` when two of them
 /// disagree. Text and a broken UTF-8 String are both UTF-8.
 fn join_string_bytes(parts: &[Value]) -> Result<Value, String> {
+    let mut first: Option<Option<&'static str>> = None;
     let mut bytes = Vec::new();
     let mut label: Option<Option<&'static str>> = None;
     for p in parts {
-        let (b, enc) = with_host(|h| {
-            h.as_str(p)
-                .map(|_| (h.string_bytes(p), h.string_encoding(p)))
+        let (b, enc, ascii) = with_host(|h| {
+            h.as_str(p).map(|_| {
+                (
+                    h.string_bytes(p),
+                    h.string_encoding(p),
+                    h.string_ascii_only(p),
+                )
+            })
         })
-        .unwrap_or_else(|| (display(p).into_bytes(), None));
+        .unwrap_or_else(|| {
+            let text = display(p);
+            let ascii = text.is_ascii();
+            (text.into_bytes(), None, ascii)
+        });
+        if b.is_empty() {
+            continue;
+        }
         let enc = enc.filter(|e| *e != crate::host::BROKEN_UTF8);
-        if !b.is_ascii() {
-            match label {
+        if enc != Some("US-ASCII") && with_host(|h| h.as_str(p)).is_some() {
+            first.get_or_insert(enc);
+        }
+        // ASCII text joins anything but an encoding that spells it otherwise.
+        let foreign = |e: Option<&str>| e.is_some_and(|e| !crate::host::ascii_superset(e));
+        if !ascii || label.is_some_and(foreign) {
+            match label.or((foreign(enc) && !bytes.is_empty()).then_some(None)) {
                 None => label = Some(enc),
                 Some(l) if l != enc => {
                     let name = |e: Option<&str>| match e {
@@ -10923,7 +10976,7 @@ fn join_string_bytes(parts: &[Value]) -> Result<Value, String> {
         }
         bytes.extend(b);
     }
-    Ok(match label.flatten() {
+    Ok(match label.or(first).flatten() {
         Some(enc) => {
             let v = new_str(bytes_to_binstr(&bytes));
             with_host(|h| h.set_string_encoding(&v, enc));
@@ -11074,7 +11127,6 @@ fn dispatch_broken_utf8(
             with_host(|h| h.set_utf8_bytes(recv, fixed.into_bytes()));
             return Ok(recv.clone());
         }
-        "encode" | "encode!" => return encode_broken_utf8(recv, name, &bytes, args),
         "dump" => {
             let units = bytes.utf8_chunks().flat_map(|chunk| {
                 let chars = chunk.valid().chars().map(u32::from);
@@ -11148,76 +11200,6 @@ fn scrub_utf8(bytes: &[u8], repl: Option<&Value>, block: Option<&Value>) -> Resu
             (None, Some(r)) if !matches!(r, Value::Undef) => out.push_str(&arg_str(r)),
             _ => out.push('\u{FFFD}'),
         }
-    }
-    Ok(out)
-}
-
-/// `encode` / `encode!` of a broken UTF-8 String. Re-encoding to UTF-8 is no
-/// conversion at all and keeps the bytes; any other target has to read the
-/// characters and fails at the first invalid byte — unless `invalid: :replace`
-/// asked for those bytes to be replaced (`replace:`, else U+FFFD into UTF-8
-/// and `?` otherwise).
-fn encode_broken_utf8(
-    recv: &Value,
-    name: &str,
-    bytes: &[u8],
-    args: &[Value],
-) -> Result<Value, String> {
-    // The NAME decides whether this is a conversion at all: every target but
-    // UTF-8 has to read the characters, modelled or not.
-    let utf8_target = match args
-        .first()
-        .filter(|a| with_host(|h| h.as_hash(a)).is_none())
-    {
-        None => true,
-        Some(a) => {
-            let raw = match with_host(|h| h.ivar_of(a, "name")) {
-                Value::Undef => arg_str(a),
-                nm => arg_str(&nm),
-            };
-            normalize_encoding_name(&raw).as_deref() == Some("UTF-8")
-        }
-    };
-    let replace = encode_replaces(args, "invalid");
-    let dest = |b: Vec<u8>| -> Value {
-        if name == "encode!" {
-            with_host(|h| h.set_utf8_bytes(recv, b));
-            recv.clone()
-        } else {
-            with_host(|h| h.new_utf8_from_bytes(b))
-        }
-    };
-    if utf8_target && !replace {
-        return Ok(dest(bytes.to_vec()));
-    }
-    if !replace {
-        let bad = bytes.utf8_chunks().find(|c| !c.invalid().is_empty());
-        let shown: String = bad
-            .map(|c| c.invalid().iter().map(|b| format!("\\x{b:02X}")).collect())
-            .unwrap_or_default();
-        return Err(raise_exc(
-            "Encoding::InvalidByteSequenceError",
-            &format!("\"{shown}\" on UTF-8"),
-        ));
-    }
-    let repl = args
-        .iter()
-        .find_map(|a| {
-            with_host(|h| h.as_hash(a))
-                .and_then(|hh| hh.get(&RKey::Sym("replace".to_string())).cloned())
-        })
-        .filter(|v| !matches!(v, Value::Undef));
-    let default = new_str(if utf8_target { "\u{FFFD}" } else { "?" }.to_string());
-    let text = scrub_utf8(bytes, Some(repl.as_ref().unwrap_or(&default)), None)?;
-    if utf8_target {
-        return Ok(dest(text.into_bytes()));
-    }
-    let clean = new_str(text);
-    let out = dispatch_string(&clean, "encode", &args[..1], None)?;
-    if name == "encode!" {
-        let (s, enc) = with_host(|h| (h.as_str(&out).unwrap_or_default(), h.string_encoding(&out)));
-        with_host(|h| h.set_str_as(recv, s, enc));
-        return Ok(recv.clone());
     }
     Ok(out)
 }
@@ -11892,98 +11874,9 @@ fn dispatch_string_body(
                 ));
             };
             with_host(|h| h.load_encoding(info));
-            let target = match normalize_encoding_name(&raw).as_deref() {
-                Some("ASCII-8BIT") => Some("ASCII-8BIT"),
-                Some("US-ASCII") => Some("US-ASCII"),
-                Some("ISO-8859-1") => Some("ISO-8859-1"),
-                _ => None,
-            };
+            let target = (info.name != "UTF-8").then_some(info.name);
             retag_string(recv, &s, target);
             Ok(recv.clone())
-        }
-        // A real transcode, not a relabel: unlike `force_encoding`, which keeps
-        // the bytes and changes the name, `encode` keeps the CHARACTERS and
-        // changes the bytes — and refuses when the target cannot spell them.
-        // `encode!` is the same conversion in place. Of the three encodings
-        // modelled here every pair converts freely for ASCII-only content and
-        // for no conversion at all; a non-ASCII string converts only to its own
-        // encoding, and every other pair raises. Measured on MRI 4.0.6:
-        //
-        //   "é".b.encode             # => "\xC3\xA9"  (no argument, no conversion)
-        //   "abc".b.encode("UTF-8")  # => "abc"       (ASCII-only, always fine)
-        //   "é".b.encode("BINARY")   # => "\xC3\xA9"  (already that encoding)
-        //   "é".b.encode("UTF-8")    # Encoding::UndefinedConversionError:
-        //                            #   "\xC3" from ASCII-8BIT to UTF-8
-        //   "é".encode("US-ASCII")   # Encoding::UndefinedConversionError:
-        //                            #   U+00E9 from UTF-8 to US-ASCII
-        //   "é".force_encoding("US-ASCII").encode("UTF-8")
-        //                            # Encoding::InvalidByteSequenceError:
-        //                            #   "\xC3" on US-ASCII
-        //
-        // The refusal is waived only by the option that names it — `undef:` for
-        // an unconvertible character, `invalid:` for a byte the SOURCE cannot
-        // read — and the unit is then replaced by the target's own replacement,
-        // U+FFFD for UTF-8 and `?` for the others:
-        //
-        //   $ /opt/homebrew/opt/ruby/bin/ruby -e 'p ["é".b.encode("UTF-8", undef: :replace),
-        //       "é".encode("US-ASCII", undef: :replace)]'
-        //   ["��", "?"]
-        "encode" | "encode!" => {
-            let from = with_host(|h| h.string_encoding(recv)).unwrap_or("UTF-8");
-            let to = encode_target(args).unwrap_or(from);
-            let target = (to != "UTF-8").then_some(to);
-            // ISO-8859-1's bytes ARE the codepoints U+0000..U+00FF, which is how
-            // its byte storage already holds them, so it converts to and from
-            // UTF-8 by relabelling — unless a UTF-8 character has no Latin-1 byte.
-            if matches!(
-                (from, to),
-                ("ISO-8859-1", "UTF-8") | ("UTF-8", "ISO-8859-1")
-            ) && s.chars().all(|c| u32::from(c) < 0x100)
-            {
-                let dest = if name == "encode!" {
-                    recv.clone()
-                } else {
-                    new_str(String::new())
-                };
-                with_host(|h| h.set_str_as(&dest, s.clone(), target));
-                return Ok(dest);
-            }
-            let mut replaced = None;
-            if !s.is_ascii() && to != from {
-                let waiver = if from == "US-ASCII" {
-                    "invalid"
-                } else {
-                    "undef"
-                };
-                if !encode_replaces(args, waiver) {
-                    return Err(encode_conversion_error(&s, from, to));
-                }
-                let repl = if to == "UTF-8" { '\u{FFFD}' } else { '?' };
-                // The source's characters ARE its bytes when it is byte-oriented,
-                // so this replaces per byte there and per codepoint in UTF-8 —
-                // which is the count MRI produces in each case.
-                replaced = Some(
-                    s.chars()
-                        .map(|c| if c.is_ascii() { c } else { repl })
-                        .collect::<String>(),
-                );
-            }
-            let dest = if name == "encode!" {
-                recv.clone()
-            } else {
-                let copy = new_str(s.clone());
-                if let Some(e) = with_host(|h| h.string_encoding(recv)) {
-                    with_host(|h| h.set_string_encoding(&copy, e));
-                }
-                copy
-            };
-            match replaced {
-                // Replacement already produced the target's own representation,
-                // so the label moves without the storage.
-                Some(content) => with_host(|h| h.set_str_as(&dest, content, target)),
-                None => retag_string(&dest, &s, target),
-            }
-            Ok(dest)
         }
         // We store UTF-8 byte content; `encoding` names UTF-8 unless the string was
         // tagged ASCII-8BIT (`String#b` / `force_encoding("BINARY")`). The returned
@@ -15472,9 +15365,19 @@ fn dispatch_array(
             Ok(recv.clone())
         }
         "join" => {
-            let sep = args.first().map(arg_str).unwrap_or_default();
+            let sep = args.first().filter(|v| !matches!(v, Value::Undef));
+            let mut parts = Vec::new();
+            join_into(recv, &arr, sep, &mut parts, &mut Vec::new())?;
+            if with_host(|h| h.any_tagged_strings()) {
+                return join_string_bytes(&parts);
+            }
             let mut out = String::new();
-            join_into(recv, &arr, &sep, &mut out, &mut Vec::new())?;
+            with_host(|h| {
+                parts.iter().for_each(|p| match h.str_ref(p) {
+                    Some(s) => out.push_str(&s),
+                    None => out.push_str(&h.to_s(p)),
+                })
+            });
             Ok(new_str(out))
         }
         // `Array#pack(fmt)` — serialize elements to a byte string per the template
@@ -17100,8 +17003,8 @@ fn flatten_depth_into(
 fn join_into(
     this: &Value,
     items: &[Value],
-    sep: &str,
-    out: &mut String,
+    sep: Option<&Value>,
+    out: &mut Vec<Value>,
     seen: &mut Vec<u32>,
 ) -> Result<(), String> {
     if let Value::Obj(id) = this {
@@ -17112,7 +17015,7 @@ fn join_into(
     }
     for (i, x) in items.iter().enumerate() {
         if i > 0 {
-            out.push_str(sep);
+            out.extend(sep.cloned());
         }
         match with_host(|h| h.as_array(x)) {
             Some(inner) => join_into(x, &inner, sep, out, seen)?,
@@ -17128,14 +17031,13 @@ fn join_into(
                         let a = dispatch(x, "to_ary", &[], None)?;
                         match with_host(|h| h.as_array(&a)) {
                             Some(inner) => join_into(&a, &inner, sep, out, seen)?,
-                            None => out.push_str(&with_host(|h| h.to_s(x))),
+                            None => out.push(x.clone()),
                         }
                     }
                     Some(m) => {
-                        let s = dispatch(x, m, &[], None)?;
-                        out.push_str(&with_host(|h| h.to_s(&s)));
+                        out.push(dispatch(x, m, &[], None)?);
                     }
-                    None => out.push_str(&with_host(|h| h.to_s(x))),
+                    None => out.push(x.clone()),
                 }
             }
         }
@@ -32384,80 +32286,6 @@ fn append_in_place(recv: &Value, s: &str, other: &str, operand: Option<&Value>) 
         let enc = h.decide_string_encoding(joined.is_ascii(), recv, s.is_ascii(), operand);
         h.set_str_as(recv, joined, enc);
     });
-}
-
-/// The encoding `String#encode` was asked to convert TO, or `None` when the
-/// call named none (a bare `encode`, or one given only an options hash — both
-/// of which convert nothing).
-fn encode_target(args: &[Value]) -> Option<&'static str> {
-    let a = args.first()?;
-    let raw = match with_host(|h| h.ivar_of(a, "name")) {
-        Value::Undef => with_host(|h| h.as_str(a))?,
-        nm => arg_str(&nm),
-    };
-    match normalize_encoding_name(&raw).as_deref() {
-        Some("ASCII-8BIT") => Some("ASCII-8BIT"),
-        Some("US-ASCII") => Some("US-ASCII"),
-        Some("ISO-8859-1") => Some("ISO-8859-1"),
-        _ => Some("UTF-8"),
-    }
-}
-
-/// Whether an `encode` call asked for `key:` (`undef` or `invalid`) to be
-/// repaired rather than refused. The two are NOT interchangeable — `invalid:`
-/// alone leaves an unconvertible character raising:
-///
-///   $ /opt/homebrew/opt/ruby/bin/ruby -e '"é".b.encode("UTF-8", invalid: :replace)'
-///   -e:1:in 'String#encode': "\xC3" from ASCII-8BIT to UTF-8 (Encoding::UndefinedConversionError)
-fn encode_replaces(args: &[Value], key: &str) -> bool {
-    args.iter().any(|a| {
-        with_host(|h| h.as_hash(a))
-            .and_then(|hh| hh.get(&RKey::Sym(key.to_string())).cloned())
-            .is_some_and(|v| v != Value::Undef)
-    })
-}
-
-/// The exception `String#encode` raises for content the target cannot spell.
-/// MRI names the FIRST offending unit, which is a codepoint when the source is
-/// UTF-8 and a byte when it is byte-oriented, and spells all three cases
-/// differently — see the call site for the measured outputs.
-fn encode_conversion_error(s: &str, from: &str, to: &str) -> String {
-    if from == "UTF-8" {
-        let c = s.chars().find(|c| !c.is_ascii()).unwrap_or('\0');
-        return raise_exc(
-            "Encoding::UndefinedConversionError",
-            &format!("U+{:04X} from UTF-8 to {to}", c as u32),
-        );
-    }
-    let b = binstr_to_bytes(s)
-        .into_iter()
-        .find(|b| *b >= 0x80)
-        .unwrap_or(0);
-    match (from, to) {
-        // A byte that US-ASCII cannot even READ is a broken sequence, not an
-        // unconvertible character.
-        ("US-ASCII", _) => raise_exc(
-            "Encoding::InvalidByteSequenceError",
-            &format!("\"\\x{b:02X}\" on US-ASCII"),
-        ),
-        // ISO-8859-1 reads every byte, as the character of that codepoint, and
-        // reaches anything but UTF-8 by way of UTF-8; the message names the
-        // whole chain and the character that has no place at its end.
-        ("ISO-8859-1", _) => raise_exc(
-            "Encoding::UndefinedConversionError",
-            &format!("U+{b:04X} to {to} in conversion from ISO-8859-1 to UTF-8 to {to}"),
-        ),
-        // ASCII-8BIT reaches anything but UTF-8 only by way of UTF-8, and the
-        // message names the whole chain rather than the endpoints.
-        (_, t) if t != "UTF-8" => raise_exc(
-            "Encoding::UndefinedConversionError",
-            &format!("\"\\x{b:02X}\" to UTF-8 in conversion from ASCII-8BIT to UTF-8 to {to}"),
-        ),
-        _ => raise_exc(
-            "Encoding::UndefinedConversionError",
-            &format!("\"\\x{b:02X}\" from ASCII-8BIT to {to}"),
-        ),
-    }
 }
 
 /// Write `bytes` into the String `recv` under its own label: a non-UTF-8

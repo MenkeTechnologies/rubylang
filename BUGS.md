@@ -1149,11 +1149,7 @@ Honest limitations of this surface:
   joins text by bytes (`+`, `<<`, interpolation), and a broken needle is never
   found (`include?` false, `index` nil). `force_encoding("UTF-8")` on bytes,
   `setbyte`, `bytesplice` and `undump` produce one rather than replacing bytes
-  with U+FFFD. ISO-8859-1 is a byte encoding beside ASCII-8BIT, so
-  `"\xC3\xA9".force_encoding("ISO-8859-1").encode("UTF-8")` is `"Ã©"`. Open: a
-  wide target (`encode("UTF-16LE")`, `"UTF-16"`, `"UTF-32LE"`) keeps the UTF-8
-  bytes under the new label, so `"ab".encode("UTF-16LE").bytes` is `[97, 98]`
-  where MRI answers `[97, 0, 98, 0]`. A Regexp's
+  with U+FFFD. A Regexp's
   `\xHH` runs are bytes too: `/\xC3\xA9/ =~ "é"` is 0. A symbol literal or a
   quoted label spelling invalid bytes (`:"\xff"`, `"\xff": 1`) is refused while
   parsing, as MRI's SyntaxError "invalid symbol". The `ruby` command reports a script that
@@ -1361,12 +1357,28 @@ Honest limitations of this surface:
     ` (autoload)` suffixes answer as MRI does, autoload state included.
     `default_internal` is nil, `Symbol#encoding` and `Regexp#encoding` /
     `#fixed_encoding?` follow MRI, and `force_encoding` with an unknown name
-    raises `ArgumentError: unknown encoding name - …`. Still open: string
-    CONTENT is only modelled as UTF-8, ASCII-8BIT or US-ASCII, so
-    `"x".force_encoding("EUC-JP").encoding` answers UTF-8 where MRI answers
-    EUC-JP; `Encoding.new` / `#dup` succeed where MRI raises; and `Object#to_s` / `Proc#inspect` report UTF-8 where MRI answers
+    raises `ArgumentError: unknown encoding name - …`. Still open: `Encoding.new` / `#dup` succeed where MRI raises; and `Object#to_s` / `Proc#inspect` report UTF-8 where MRI answers
     ASCII-8BIT (`nil`, `Integer`, `Symbol`, `Float`, `Class` and the Array/Hash/
     Range forms built from them already answer US-ASCII).
+  - **`String#encode` between encodings — fixed.** Every target but ASCII-8BIT,
+    US-ASCII and ISO-8859-1 answered the UTF-8 String unchanged
+    (`"é".encode("UTF-16LE").bytes` was `[195, 169]`), a source encoding argument
+    was dropped, and an unknown name was UTF-8. `src/transcode.rs` computes the
+    UTF-16 and UTF-32 forms and reads the single-byte, Shift_JIS, Windows-31J,
+    EUC-JP, EUC-KR, CP949, GB2312, GBK and Big5 tables that
+    `tools/gen_transcode_table.rb` takes from MRI. `invalid:`, `undef:`,
+    `replace:`, `fallback:`, `xml:` and the newline options, the errors and
+    their readers (`error_char`, `error_bytes`, …) follow `transcode.c`. A String
+    keeps any label `force_encoding` gives it and its character methods read it
+    in that encoding; an IO opened for writing with an external encoding
+    converts to it, and lines and characters of a UTF-16 or multibyte stream are
+    read whole. Still open: no conversion to or from GB18030, EUC-TW, CESU-8,
+    UTF8-MAC, the ISO-2022-JP family and the vendor variants
+    (ConverterNotFoundError) nor characters for them; no `Encoding::Converter`;
+    a Symbol keeps no encoding but UTF-8 or US-ASCII; a Regexp match or a
+    block of a multibyte String sees UTF-8 text; `"%s" % utf16` joins bytes; and
+    `StringIO#getc` reads a multibyte String by bytes. `Array#join` of parts
+    that are not Strings answers UTF-8 where MRI answers US-ASCII.
   - **`String#dump` / `#undump` — fixed.** Ported from MRI's `rb_str_dump` and
     `str_undump`: every non-printable-ASCII character is escaped (`\uXXXX` /
     `\u{X}` for UTF-8, `\xNN` per byte otherwise), and `undump` reads the

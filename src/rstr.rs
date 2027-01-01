@@ -49,6 +49,11 @@ impl RStr {
             RStr::Bytes(_, enc) => Some(enc),
         }
     }
+    /// `is_ascii_string`: whether the String holds ASCII characters only, which
+    /// none does under an encoding that spells them differently (UTF-16).
+    pub fn is_ascii_only(&self) -> bool {
+        self.bytes().is_ascii() && self.encoding().map_or(true, crate::host::ascii_superset)
+    }
     /// The bytes the String holds.
     pub fn bytes(&self) -> &[u8] {
         match self {

@@ -11,6 +11,7 @@ use crate::builtins::{
     raise_exc_with, strerror_text, sym_opt, to_int, type_name_for,
 };
 use crate::host::{call_proc, has_pending_signal, io_id, with_host, IoCell, RubyHost};
+use crate::transcode::{Codec, Unit};
 use fusevm::Value;
 use std::os::unix::io::RawFd;
 
@@ -271,6 +272,20 @@ pub fn mode_from_args(args: &[Value]) -> Result<Mode, String> {
     }
     if let Some(e) = opt("internal_encoding").filter(|v| !matches!(v, Value::Undef)) {
         mode.internal = Some(encoding_arg(&e)?);
+    }
+    // `validate_enc_binmode`: text mode has to find line ends in the bytes.
+    if mode.flags & libc::O_ACCMODE != libc::O_WRONLY
+        && !mode.binary
+        && mode.internal.is_none()
+        && mode
+            .external
+            .as_deref()
+            .is_some_and(|e| !crate::host::ascii_superset(e))
+    {
+        return Err(raise_exc(
+            "ArgumentError",
+            "ASCII incompatible encoding needs binmode",
+        ));
     }
     Ok(mode)
 }
@@ -572,6 +587,18 @@ fn take_line(v: &Value, opts: &LineOpts) -> Result<Option<Vec<u8>>, String> {
         Some(s) => s,
         None => b"",
     };
+    // In UTF-16 and UTF-32 a terminator is spelled in code units, and only
+    // counts where one starts.
+    let (codec, unit) = match multibyte_codec(v) {
+        Some(codec @ Codec::Wide { unit, .. }) => (codec, unit),
+        _ => (Codec::Utf8, 1),
+    };
+    let spelled = |b: &[u8]| -> Vec<u8> {
+        let text = std::str::from_utf8(b).ok().filter(|_| unit > 1);
+        text.and_then(|t| codec.encode(t).ok())
+            .unwrap_or_else(|| b.to_vec())
+    };
+    let sep = &spelled(sep)[..];
     let mut searched = 0;
     let end = loop {
         let (found, len) = with_rbuf(v, |b| {
@@ -580,10 +607,9 @@ fn take_line(v: &Value, opts: &LineOpts) -> Result<Option<Vec<u8>>, String> {
             let at = match sep {
                 [] => None,
                 [c] => a[from..].iter().position(|x| x == c).map(|i| from + i + 1),
-                _ => a[from..]
-                    .windows(sep.len())
-                    .position(|w| w == sep)
-                    .map(|i| from + i + sep.len()),
+                _ => (from..a.len())
+                    .find(|i| i % unit == 0 && a[*i..].starts_with(sep))
+                    .map(|i| i + sep.len()),
             };
             (at, a.len())
         });
@@ -616,19 +642,19 @@ fn take_line(v: &Value, opts: &LineOpts) -> Result<Option<Vec<u8>>, String> {
         }
     }
     if opts.chomp {
-        chomp(&mut line, if paragraph { b"\n\n" } else { sep });
+        chomp(&mut line, sep, &spelled(b"\n"), &spelled(b"\r"));
     }
     Ok(Some(line))
 }
 
 /// Strip a line's own terminator, `\r\n` counting as one for the default.
-fn chomp(line: &mut Vec<u8>, sep: &[u8]) {
+fn chomp(line: &mut Vec<u8>, sep: &[u8], lf: &[u8], cr: &[u8]) {
     if sep.is_empty() || !line.ends_with(sep) {
         return;
     }
     line.truncate(line.len() - sep.len());
-    if sep == b"\n" && line.last() == Some(&b'\r') {
-        line.pop();
+    if sep == lf && line.ends_with(cr) {
+        line.truncate(line.len() - cr.len());
     }
 }
 
@@ -687,6 +713,38 @@ fn text(v: &Value, bytes: Vec<u8>) -> Result<Value, String> {
     }
 }
 
+/// `do_writeconv`: the bytes writing `v` puts into the stream, in its external
+/// encoding when it was given one. `bytes` is `v` as it would be written.
+fn to_external(io: &Value, v: &Value, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let external = with_stream(io, |s| s.external.clone()).flatten();
+    let label = with_host(|h| h.string_encoding(v)).unwrap_or("UTF-8");
+    match external {
+        Some(to) if to != "ASCII-8BIT" && to != label => {
+            let to = with_host(|h| h.new_string(to));
+            let s = dispatch(&encoded(bytes, Some(label)), "encode", &[to], None)?;
+            Ok(with_host(|h| h.string_bytes(&s)))
+        }
+        _ => Ok(bytes),
+    }
+}
+
+/// The bytes of `args` as `write` puts them into the stream.
+fn external_bytes(io: &Value, args: &[Value]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for a in args {
+        out.extend(to_external(io, a, out_bytes(a))?);
+    }
+    Ok(out)
+}
+
+/// The codec of a stream whose external encoding spells characters in more than
+/// one byte, other than UTF-8.
+fn multibyte_codec(v: &Value) -> Option<Codec> {
+    with_stream(v, |s| s.external.as_deref().and_then(Codec::of))
+        .flatten()
+        .filter(|c| !c.single_byte() && !matches!(c, Codec::Utf8))
+}
+
 /// A String holding `bytes` in the encoding named `name` (UTF-8 for `None`).
 pub fn encoded(bytes: Vec<u8>, name: Option<&str>) -> Value {
     let info = name
@@ -727,6 +785,22 @@ fn read_char(v: &Value) -> Result<Option<Value>, String> {
         return Ok(None);
     };
     let mut bytes = first;
+    if let Some(codec) = multibyte_codec(v) {
+        while matches!(
+            codec.read(&bytes),
+            Unit::Invalid {
+                incomplete: true,
+                ..
+            }
+        ) {
+            let more = read_exact(v, 1)?;
+            if more.is_empty() {
+                break;
+            }
+            bytes.extend(more);
+        }
+        return text(v, bytes).map(Some);
+    }
     let len = if is_binary(v) { 1 } else { utf8_len(b0) };
     if len > 1 {
         while with_rbuf(v, |b| b.avail().len()) < len - 1 && fill(v)? {}
@@ -1009,33 +1083,31 @@ pub fn dispatch_io(
         "printf" if args.is_empty() => Ok(Value::Undef),
         "printf" => {
             let out = io_printf_text(args)?;
-            write(recv, out.as_bytes())?;
+            write(recv, &to_external(recv, &Value::Undef, out.into_bytes())?)?;
             Ok(Value::Undef)
         }
         "putc" if args.len() == 1 => {
             write(recv, putc_text(&args[0])?.as_bytes())?;
             Ok(args[0].clone())
         }
-        "write" => {
-            let out: Vec<Vec<u8>> = args.iter().map(out_bytes).collect();
-            write(recv, &out.concat()).map(|n| Value::Int(n as i64))
-        }
+        "write" => write(recv, &external_bytes(recv, args)?).map(|n| Value::Int(n as i64)),
         "<<" => {
-            write(recv, &out_bytes(&args[0]))?;
+            write(recv, &external_bytes(recv, &args[..1])?)?;
             Ok(recv.clone())
         }
         "print" => {
-            let out: Vec<Vec<u8>> = args.iter().map(out_bytes).collect();
-            write(recv, &out.concat())?;
+            write(recv, &external_bytes(recv, args)?)?;
             Ok(Value::Undef)
         }
         "puts" => {
             let mut out = Vec::new();
             for a in args {
-                puts_bytes(a, &mut out, &mut Vec::new());
+                let mut line = Vec::new();
+                puts_bytes(a, &mut line, &mut Vec::new());
+                out.extend(to_external(recv, a, line)?);
             }
             if args.is_empty() {
-                out.push(b'\n');
+                out.extend(to_external(recv, &Value::Undef, b"\n".to_vec())?);
             }
             write(recv, &out)?;
             Ok(Value::Undef)
@@ -1782,7 +1854,7 @@ pub fn class_method(
                 if let Some(at) = offset {
                     seek(io, to_int(at)?, libc::SEEK_SET)?;
                 }
-                let data = positional.get(1).map(out_bytes).unwrap_or_default();
+                let data = external_bytes(io, positional.get(1).map_or(&[], std::slice::from_ref))?;
                 write(io, &data).map(|n| Value::Int(n as i64))
             })
         })(),

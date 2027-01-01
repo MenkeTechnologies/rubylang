@@ -11169,3 +11169,409 @@ tm: [true, true, true, 1, true, true, true, true, true, true, true]
 14.!=(2): true
 14.!=(3): true
 14.!=(4): false
+#==#
+1: ["\u00E9\u20AC", "UTF-16LE", [233, 0, 172, 32]]
+2: ["\u00E9\u{1F600}", "UTF-16BE", [0, 233, 216, 61, 222, 0]]
+3: ["\xFE\xFF\x00\xE9", "UTF-16", [254, 255, 0, 233]]
+4: ["\u00E9", "UTF-32LE", [233, 0, 0, 0]]
+5: ["\x00\x00\xFE\xFF\x00\x00\x00\xE9", "UTF-32", [0, 0, 254, 255, 0, 0, 0, 233]]
+6: ["\xE9\x80", "Windows-1252", [233, 128]]
+7: ["\xE9\xA4", "ISO-8859-15", [233, 164]]
+8: ["\xCA", "KOI8-R", [202]]
+9: ["Encoding::UndefinedConversionError: U+00E9 from UTF-8 to Shift_JIS", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 85, 110, 100, 101, 102, 105, 110, 101, 100, 67, 111, 110, 118, 101, 114, 115, 105, 111, 110, 69, 114, 114, 111, 114, 58, 32, 85, 43, 48, 48, 69, 57, 32, 102, 114, 111, 109, 32, 85, 84, 70, 45, 56, 32, 116, 111, 32, 83, 104, 105, 102, 116, 95, 74, 73, 83]]
+10: ["\x{93FA}\x{967B}", "Shift_JIS", [147, 250, 150, 123]]
+11: ["\x{C6FC}\x{CBDC}", "EUC-JP", [198, 252, 203, 220]]
+12: ["\xE9", "ISO-8859-2", [233]]
+13: ["Encoding::UndefinedConversionError: U+65E5 from UTF-8 to WINDOWS-1252", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 85, 110, 100, 101, 102, 105, 110, 101, 100, 67, 111, 110, 118, 101, 114, 115, 105, 111, 110, 69, 114, 114, 111, 114, 58, 32, 85, 43, 54, 53, 69, 53, 32, 102, 114, 111, 109, 32, 85, 84, 70, 45, 56, 32, 116, 111, 32, 87, 73, 78, 68, 79, 87, 83, 45, 49, 50, 53, 50]]
+14: ["?", "Windows-1252", [63]]
+15: ["a*b", "Windows-1252", [97, 42, 98]]
+16: ["aXb", "US-ASCII", [97, 88, 98]]
+17: ["a<26085>b", "US-ASCII", [97, 60, 50, 54, 48, 56, 53, 62, 98]]
+18: ["a&lt;&amp;\"&#xE9;&gt;", "US-ASCII", [97, 38, 108, 116, 59, 38, 97, 109, 112, 59, 34, 38, 35, 120, 69, 57, 59, 38, 103, 116, 59]]
+19: ["\"a&lt;&amp;&quot;é&gt;\"", "UTF-8", [34, 97, 38, 108, 116, 59, 38, 97, 109, 112, 59, 38, 113, 117, 111, 116, 59, 195, 169, 38, 103, 116, 59, 34]]
+20: ["a\nb\nc\n", "UTF-8", [97, 10, 98, 10, 99, 10]]
+21: ["a\r\nb", "UTF-8", [97, 13, 10, 98]]
+22: ["a\rb", "UTF-8", [97, 13, 98]]
+23: ["é€", "UTF-8", [195, 169, 226, 130, 172]]
+24: ["Encoding::UndefinedConversionError: \"\\x81\" from WINDOWS-1252 to UTF-8", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 85, 110, 100, 101, 102, 105, 110, 101, 100, 67, 111, 110, 118, 101, 114, 115, 105, 111, 110, 69, 114, 114, 111, 114, 58, 32, 34, 92, 120, 56, 49, 34, 32, 102, 114, 111, 109, 32, 87, 73, 78, 68, 79, 87, 83, 45, 49, 50, 53, 50, 32, 116, 111, 32, 85, 84, 70, 45, 56]]
+25: ["�", "UTF-8", [239, 191, 189]]
+26: ["hi", "UTF-8", [104, 105]]
+27: ["h", "UTF-8", [104]]
+28: ["Encoding::InvalidByteSequenceError: incomplete \"i\" on UTF-16LE", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 73, 110, 118, 97, 108, 105, 100, 66, 121, 116, 101, 83, 101, 113, 117, 101, 110, 99, 101, 69, 114, 114, 111, 114, 58, 32, 105, 110, 99, 111, 109, 112, 108, 101, 116, 101, 32, 34, 105, 34, 32, 111, 110, 32, 85, 84, 70, 45, 49, 54, 76, 69]]
+29: ["Encoding::InvalidByteSequenceError: \"\\x00\\xD8\" followed by \"a\\x00\" on UTF-16LE", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 73, 110, 118, 97, 108, 105, 100, 66, 121, 116, 101, 83, 101, 113, 117, 101, 110, 99, 101, 69, 114, 114, 111, 114, 58, 32, 34, 92, 120, 48, 48, 92, 120, 68, 56, 34, 32, 102, 111, 108, 108, 111, 119, 101, 100, 32, 98, 121, 32, 34, 97, 92, 120, 48, 48, 34, 32, 111, 110, 32, 85, 84, 70, 45, 49, 54, 76, 69]]
+30: 1
+31: true
+32: 2
+33: [233, 97]
+34: 233
+35: ["\u00E9", "UTF-16LE", [233, 0]]
+36: ["a\u00E9", "UTF-16LE", [97, 0, 233, 0]]
+37: ["Encoding::CompatibilityError: incompatible character encodings: UTF-16LE and UTF-8", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 67, 111, 109, 112, 97, 116, 105, 98, 105, 108, 105, 116, 121, 69, 114, 114, 111, 114, 58, 32, 105, 110, 99, 111, 109, 112, 97, 116, 105, 98, 108, 101, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 32, 101, 110, 99, 111, 100, 105, 110, 103, 115, 58, 32, 85, 84, 70, 45, 49, 54, 76, 69, 32, 97, 110, 100, 32, 85, 84, 70, 45, 56]]
+38: false
+39: ["\"\\u00E9a\"", "UTF-8", [34, 92, 117, 48, 48, 69, 57, 97, 34]]
+40: ["\"\\xE9\"", "UTF-8", [34, 92, 120, 69, 57, 34]]
+41: ["\xC9A", "Windows-1252", [201, 65]]
+42: ["é", "UTF-8", [195, 169]]
+43: ["Encoding::ConverterNotFoundError: code converter not found (UTF-8 to nope)", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 67, 111, 110, 118, 101, 114, 116, 101, 114, 78, 111, 116, 70, 111, 117, 110, 100, 69, 114, 114, 111, 114, 58, 32, 99, 111, 100, 101, 32, 99, 111, 110, 118, 101, 114, 116, 101, 114, 32, 110, 111, 116, 32, 102, 111, 117, 110, 100, 32, 40, 85, 84, 70, 45, 56, 32, 116, 111, 32, 110, 111, 112, 101, 41]]
+44: ["Encoding::ConverterNotFoundError: code converter not found (nope to UTF-8)", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 67, 111, 110, 118, 101, 114, 116, 101, 114, 78, 111, 116, 70, 111, 117, 110, 100, 69, 114, 114, 111, 114, 58, 32, 99, 111, 100, 101, 32, 99, 111, 110, 118, 101, 114, 116, 101, 114, 32, 110, 111, 116, 32, 102, 111, 117, 110, 100, 32, 40, 110, 111, 112, 101, 32, 116, 111, 32, 85, 84, 70, 45, 56, 41]]
+45: ["é", "UTF-8", [195, 169]]
+46: ["é", "UTF-8", [195, 169]]
+47: ["\u00E9a", "UTF-16LE", [233, 0, 97, 0]]
+48: ["é", "UTF-8", [195, 169]]
+49: ["�", "UTF-8", [239, 191, 189]]
+50: ["\uFFFD", "UTF-16LE", [253, 255]]
+51: ["Encoding::InvalidByteSequenceError: incomplete \"\\xE9\" on UTF-8", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 73, 110, 118, 97, 108, 105, 100, 66, 121, 116, 101, 83, 101, 113, 117, 101, 110, 99, 101, 69, 114, 114, 111, 114, 58, 32, 105, 110, 99, 111, 109, 112, 108, 101, 116, 101, 32, 34, 92, 120, 69, 57, 34, 32, 111, 110, 32, 85, 84, 70, 45, 56]]
+52: ["Encoding::ConverterNotFoundError: code converter not found (UTF-8 to UTF-7)", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 67, 111, 110, 118, 101, 114, 116, 101, 114, 78, 111, 116, 70, 111, 117, 110, 100, 69, 114, 114, 111, 114, 58, 32, 99, 111, 100, 101, 32, 99, 111, 110, 118, 101, 114, 116, 101, 114, 32, 110, 111, 116, 32, 102, 111, 117, 110, 100, 32, 40, 85, 84, 70, 45, 56, 32, 116, 111, 32, 85, 84, 70, 45, 55, 41]]
+53: ["\u00E9", "UTF-16LE", [233, 0]]
+54: ["e\u0301", "UTF-16BE", [0, 101, 3, 1]]
+55: ["\u00E9", "UTF-16LE", [233, 0]]
+56: ["ArgumentError: unknown value for undefined character option", "UTF-8", [65, 114, 103, 117, 109, 101, 110, 116, 69, 114, 114, 111, 114, 58, 32, 117, 110, 107, 110, 111, 119, 110, 32, 118, 97, 108, 117, 101, 32, 102, 111, 114, 32, 117, 110, 100, 101, 102, 105, 110, 101, 100, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 32, 111, 112, 116, 105, 111, 110]]
+57: ["Encoding::UndefinedConversionError: U+00E9 from UTF-8 to US-ASCII", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 85, 110, 100, 101, 102, 105, 110, 101, 100, 67, 111, 110, 118, 101, 114, 115, 105, 111, 110, 69, 114, 114, 111, 114, 58, 32, 85, 43, 48, 48, 69, 57, 32, 102, 114, 111, 109, 32, 85, 84, 70, 45, 56, 32, 116, 111, 32, 85, 83, 45, 65, 83, 67, 73, 73]]
+58: ["Encoding::UndefinedConversionError: \"\\xC3\" to UTF-8 in conversion from ASCII-8BIT to UTF-8 to UTF-16LE", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 85, 110, 100, 101, 102, 105, 110, 101, 100, 67, 111, 110, 118, 101, 114, 115, 105, 111, 110, 69, 114, 114, 111, 114, 58, 32, 34, 92, 120, 67, 51, 34, 32, 116, 111, 32, 85, 84, 70, 45, 56, 32, 105, 110, 32, 99, 111, 110, 118, 101, 114, 115, 105, 111, 110, 32, 102, 114, 111, 109, 32, 65, 83, 67, 73, 73, 45, 56, 66, 73, 84, 32, 116, 111, 32, 85, 84, 70, 45, 56, 32, 116, 111, 32, 85, 84, 70, 45, 49, 54, 76, 69]]
+59: ["??", "Windows-1252", [63, 63]]
+60: ["Encoding::UndefinedConversionError: U+0301 from UTF-8 to WINDOWS-1252", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 85, 110, 100, 101, 102, 105, 110, 101, 100, 67, 111, 110, 118, 101, 114, 115, 105, 111, 110, 69, 114, 114, 111, 114, 58, 32, 85, 43, 48, 51, 48, 49, 32, 102, 114, 111, 109, 32, 85, 84, 70, 45, 56, 32, 116, 111, 32, 87, 73, 78, 68, 79, 87, 83, 45, 49, 50, 53, 50]]
+61: ["日", "UTF-8", "ISO-8859-1", #<Encoding:UTF-8>, #<Encoding:ISO-8859-1>]
+62: ["\xFF", nil, "UTF-8", false]
+65: 2
+66: ["x", "1"]
+67: ["\x82", "IBM437", [130]]
+68: ["\x8E", "macRoman", [142]]
+69: ["Encoding::UndefinedConversionError: U+00E9 from UTF-8 to ASCII-8BIT", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 85, 110, 100, 101, 102, 105, 110, 101, 100, 67, 111, 110, 118, 101, 114, 115, 105, 111, 110, 69, 114, 114, 111, 114, 58, 32, 85, 43, 48, 48, 69, 57, 32, 102, 114, 111, 109, 32, 85, 84, 70, 45, 56, 32, 116, 111, 32, 65, 83, 67, 73, 73, 45, 56, 66, 73, 84]]
+70: [[97, 0], [98, 0], [99, 0]]
+71: ["Encoding::UndefinedConversionError: U+00E9 from UTF-8 to EUC-KR", "UTF-8", [69, 110, 99, 111, 100, 105, 110, 103, 58, 58, 85, 110, 100, 101, 102, 105, 110, 101, 100, 67, 111, 110, 118, 101, 114, 115, 105, 111, 110, 69, 114, 114, 111, 114, 58, 32, 85, 43, 48, 48, 69, 57, 32, 102, 114, 111, 109, 32, 85, 84, 70, 45, 56, 32, 116, 111, 32, 69, 85, 67, 45, 75, 82]]
+73: ["\x{C7D1}", "EUC-KR", [199, 209]]
+74: ["\x{D6D0}", "GBK", [214, 208]]
+75: ["\x{A4A4}", "Big5", [164, 164]]
+#==#
+"\xD8\x00\x00a" UTF-16BE {}: ["InvalidByteSequenceError", "\"\\xD8\\x00\" followed by \"\\x00\" on UTF-16BE", "\xD8\x00", "\x00", false]
+"\xD8\x00\x00a" UTF-16BE {invalid: :replace, undef: :replace}: "�a"
+"\xDC\x00\x00a" UTF-16BE {}: ["InvalidByteSequenceError", "\"\\xDC\\x00\" on UTF-16BE", "\xDC\x00", nil, false]
+"\xDC\x00\x00a" UTF-16BE {invalid: :replace, undef: :replace}: "�a"
+"\xD8" UTF-16BE {}: ["InvalidByteSequenceError", "incomplete \"\\xD8\" on UTF-16BE", "\xD8", nil, true]
+"\xD8" UTF-16BE {invalid: :replace, undef: :replace}: "�"
+"\xD8\x00" UTF-16BE {}: ["InvalidByteSequenceError", "incomplete \"\\xD8\\x00\" on UTF-16BE", "\xD8\x00", nil, true]
+"\xD8\x00" UTF-16BE {invalid: :replace, undef: :replace}: "�"
+"\xD8\x00\xDC" UTF-16BE {}: ["InvalidByteSequenceError", "incomplete \"\\xD8\\x00\\xDC\" on UTF-16BE", "\xD8\x00\xDC", nil, true]
+"\xD8\x00\xDC" UTF-16BE {invalid: :replace, undef: :replace}: "�"
+"\x00" UTF-16BE {}: ["InvalidByteSequenceError", "incomplete \"\\x00\" on UTF-16BE", "\x00", nil, true]
+"\x00" UTF-16BE {invalid: :replace, undef: :replace}: "�"
+"\x00\xD8a\x00" UTF-16LE {}: ["InvalidByteSequenceError", "\"\\x00\\xD8\" followed by \"a\\x00\" on UTF-16LE", "\x00\xD8", "a\x00", false]
+"\x00\xD8a\x00" UTF-16LE {invalid: :replace, undef: :replace}: "�a"
+"\x00\xDCa\x00" UTF-16LE {}: ["InvalidByteSequenceError", "\"\\x00\\xDC\" on UTF-16LE", "\x00\xDC", nil, false]
+"\x00\xDCa\x00" UTF-16LE {invalid: :replace, undef: :replace}: "�a"
+"\x00\xD8" UTF-16LE {}: ["InvalidByteSequenceError", "incomplete \"\\x00\\xD8\" on UTF-16LE", "\x00\xD8", nil, true]
+"\x00\xD8" UTF-16LE {invalid: :replace, undef: :replace}: "�"
+"\x00\xD8\x00" UTF-16LE {}: ["InvalidByteSequenceError", "incomplete \"\\x00\\xD8\\x00\" on UTF-16LE", "\x00\xD8\x00", nil, true]
+"\x00\xD8\x00" UTF-16LE {invalid: :replace, undef: :replace}: "�"
+"a" UTF-16LE {}: ["InvalidByteSequenceError", "incomplete \"a\" on UTF-16LE", "a", nil, true]
+"a" UTF-16LE {invalid: :replace, undef: :replace}: "�"
+"\x00\xD8\x00\x00a\x00\x00\x00" UTF-32LE {}: ["InvalidByteSequenceError", "\"\\x00\\xD8\\x00\\x00\" on UTF-32LE", "\x00\xD8\x00\x00", nil, false]
+"\x00\xD8\x00\x00a\x00\x00\x00" UTF-32LE {invalid: :replace, undef: :replace}: "�a"
+"\x00\x00\x11\x00a\x00\x00\x00" UTF-32LE {}: ["InvalidByteSequenceError", "\"\\x00\\x00\\x11\\x00\" on UTF-32LE", "\x00\x00\x11\x00", nil, false]
+"\x00\x00\x11\x00a\x00\x00\x00" UTF-32LE {invalid: :replace, undef: :replace}: "�a"
+"a\x00\x00\x01b\x00\x00\x00" UTF-32LE {}: ["InvalidByteSequenceError", "\"a\\x00\\x00\\x01\" on UTF-32LE", "a\x00\x00\x01", nil, false]
+"a\x00\x00\x01b\x00\x00\x00" UTF-32LE {invalid: :replace, undef: :replace}: "�b"
+"a\x00" UTF-32LE {}: ["InvalidByteSequenceError", "incomplete \"a\\x00\" on UTF-32LE", "a\x00", nil, true]
+"a\x00" UTF-32LE {invalid: :replace, undef: :replace}: "�"
+"\x00\x00\xD8\x00\x00\x00\x00a" UTF-32BE {}: ["InvalidByteSequenceError", "\"\\x00\\x00\\xD8\\x00\" on UTF-32BE", "\x00\x00\xD8\x00", nil, false]
+"\x00\x00\xD8\x00\x00\x00\x00a" UTF-32BE {invalid: :replace, undef: :replace}: "�a"
+"\x00\x11\x00\x00\x00\x00\x00a" UTF-32BE {}: ["InvalidByteSequenceError", "\"\\x00\\x11\\x00\\x00\" on UTF-32BE", "\x00\x11\x00\x00", nil, false]
+"\x00\x11\x00\x00\x00\x00\x00a" UTF-32BE {invalid: :replace, undef: :replace}: "�a"
+"\x01\x00\x00a\x00\x00\x00b" UTF-32BE {}: ["InvalidByteSequenceError", "\"\\x01\\x00\\x00a\" on UTF-32BE", "\x01\x00\x00a", nil, false]
+"\x01\x00\x00a\x00\x00\x00b" UTF-32BE {invalid: :replace, undef: :replace}: "�b"
+"\x00\x00" UTF-32BE {}: ["InvalidByteSequenceError", "incomplete \"\\x00\\x00\" on UTF-32BE", "\x00\x00", nil, true]
+"\x00\x00" UTF-32BE {invalid: :replace, undef: :replace}: "�"
+"\xFF\xFEa\x00" UTF-16 {}: "a"
+"\xFF\xFEa\x00" UTF-16 {invalid: :replace, undef: :replace}: "a"
+"\x00a" UTF-16 {}: ["InvalidByteSequenceError", "\"\\x00a\" on UTF-16", "\x00a", nil, false]
+"\x00a" UTF-16 {invalid: :replace, undef: :replace}: "�"
+"\xFE\xFF\x00a" UTF-16 {}: "a"
+"\xFE\xFF\x00a" UTF-16 {invalid: :replace, undef: :replace}: "a"
+"\xFF" UTF-16 {}: ["InvalidByteSequenceError", "incomplete \"\\xFF\" on UTF-16", "\xFF", nil, true]
+"\xFF" UTF-16 {invalid: :replace, undef: :replace}: "�"
+"\xFE\xFF\xD8\x00\x00a" UTF-16 {}: ["InvalidByteSequenceError", "\"\\xD8\\x00\" followed by \"\\x00\" on UTF-16", "\xD8\x00", "\x00", false]
+"\xFE\xFF\xD8\x00\x00a" UTF-16 {invalid: :replace, undef: :replace}: "�a"
+"\xFF\xFE\x00\x00a\x00\x00\x00" UTF-32 {}: "a"
+"\xFF\xFE\x00\x00a\x00\x00\x00" UTF-32 {invalid: :replace, undef: :replace}: "a"
+"\x00\x00\xFE\xFF\x00\x00\x00a" UTF-32 {}: "a"
+"\x00\x00\xFE\xFF\x00\x00\x00a" UTF-32 {invalid: :replace, undef: :replace}: "a"
+"a\x00\x00\x00" UTF-32 {}: ["InvalidByteSequenceError", "\"a\\x00\\x00\\x00\" on UTF-32", "a\x00\x00\x00", nil, false]
+"a\x00\x00\x00" UTF-32 {invalid: :replace, undef: :replace}: "�"
+"\x93 a" Shift_JIS {}: ["InvalidByteSequenceError", "\"\\x93\" followed by \" \" on Shift_JIS", "\x93", " ", false]
+"\x93 a" Shift_JIS {invalid: :replace, undef: :replace}: "� a"
+"\x93" Shift_JIS {}: ["InvalidByteSequenceError", "incomplete \"\\x93\" on Shift_JIS", "\x93", nil, true]
+"\x93" Shift_JIS {invalid: :replace, undef: :replace}: "�"
+"\xFDa" Shift_JIS {}: ["InvalidByteSequenceError", "\"\\xFD\" on Shift_JIS", "\xFD", nil, false]
+"\xFDa" Shift_JIS {invalid: :replace, undef: :replace}: "�a"
+"\x85@" Shift_JIS {}: ["UndefinedConversionError", "\"\\x85@\" from Shift_JIS to UTF-8", nil, nil, nil]
+"\x85@" Shift_JIS {invalid: :replace, undef: :replace}: "�"
+"\xA0" Shift_JIS {}: ["InvalidByteSequenceError", "\"\\xA0\" on Shift_JIS", "\xA0", nil, false]
+"\xA0" Shift_JIS {invalid: :replace, undef: :replace}: "�"
+"\x81\xAD" Shift_JIS {}: ["UndefinedConversionError", "\"\\x81\\xAD\" from Shift_JIS to UTF-8", nil, nil, nil]
+"\x81\xAD" Shift_JIS {invalid: :replace, undef: :replace}: "�"
+"\x8F\xA1a" EUC-JP {}: ["InvalidByteSequenceError", "\"\\x8F\\xA1\" followed by \"a\" on EUC-JP", "\x8F\xA1", "a", false]
+"\x8F\xA1a" EUC-JP {invalid: :replace, undef: :replace}: "�a"
+"\xB0a" EUC-JP {}: ["InvalidByteSequenceError", "\"\\xB0\" followed by \"a\" on EUC-JP", "\xB0", "a", false]
+"\xB0a" EUC-JP {invalid: :replace, undef: :replace}: "�a"
+"\x8E\xE0" EUC-JP {}: ["UndefinedConversionError", "\"\\x8E\\xE0\" from EUC-JP to UTF-8", nil, nil, nil]
+"\x8E\xE0" EUC-JP {invalid: :replace, undef: :replace}: "�"
+"\xA9\xA1" EUC-JP {}: ["UndefinedConversionError", "\"\\xA9\\xA1\" from EUC-JP to UTF-8", nil, nil, nil]
+"\xA9\xA1" EUC-JP {invalid: :replace, undef: :replace}: "�"
+"\x8F\xA1\xA1" EUC-JP {}: ["UndefinedConversionError", "\"\\x8F\\xA1\\xA1\" from EUC-JP to UTF-8", nil, nil, nil]
+"\x8F\xA1\xA1" EUC-JP {invalid: :replace, undef: :replace}: "�"
+"\xFF" EUC-JP {}: ["InvalidByteSequenceError", "\"\\xFF\" on EUC-JP", "\xFF", nil, false]
+"\xFF" EUC-JP {invalid: :replace, undef: :replace}: "�"
+"\x80" GBK {}: "€"
+"\x80" GBK {invalid: :replace, undef: :replace}: "€"
+"\xFF" GBK {}: ["InvalidByteSequenceError", "\"\\xFF\" on GBK", "\xFF", nil, false]
+"\xFF" GBK {invalid: :replace, undef: :replace}: "�"
+"\x81 " GBK {}: ["InvalidByteSequenceError", "\"\\x81\" followed by \" \" on GBK", "\x81", " ", false]
+"\x81 " GBK {invalid: :replace, undef: :replace}: "� "
+"\xA1@" GBK {}: ["UndefinedConversionError", "\"\\xA1@\" from GBK to UTF-8", nil, nil, nil]
+"\xA1@" GBK {invalid: :replace, undef: :replace}: "�"
+"\xC9\xA1" EUC-KR {}: ["UndefinedConversionError", "\"\\xC9\\xA1\" from EUC-KR to UTF-8", nil, nil, nil]
+"\xC9\xA1" EUC-KR {invalid: :replace, undef: :replace}: "�"
+"\x80" EUC-KR {}: ["InvalidByteSequenceError", "\"\\x80\" on EUC-KR", "\x80", nil, false]
+"\x80" EUC-KR {invalid: :replace, undef: :replace}: "�"
+"\xA1 " Big5 {}: ["InvalidByteSequenceError", "\"\\xA1\" followed by \" \" on Big5", "\xA1", " ", false]
+"\xA1 " Big5 {invalid: :replace, undef: :replace}: "� "
+"\xE3\x81a" UTF-8 {}: ["InvalidByteSequenceError", "\"\\xE3\\x81\" followed by \"a\" on UTF-8", "\xE3\x81", "a", false]
+"\xE3\x81a" UTF-8 {invalid: :replace, undef: :replace}: "\uFFFDa"
+"\xE3a" UTF-8 {}: ["InvalidByteSequenceError", "\"\\xE3\" followed by \"a\" on UTF-8", "\xE3", "a", false]
+"\xE3a" UTF-8 {invalid: :replace, undef: :replace}: "\uFFFDa"
+"\xFFa" UTF-8 {}: ["InvalidByteSequenceError", "\"\\xFF\" on UTF-8", "\xFF", nil, false]
+"\xFFa" UTF-8 {invalid: :replace, undef: :replace}: "\uFFFDa"
+"\xED\xA0\x80" UTF-8 {}: ["InvalidByteSequenceError", "\"\\xED\" followed by \"\\xA0\" on UTF-8", "\xED", "\xA0", false]
+"\xED\xA0\x80" UTF-8 {invalid: :replace, undef: :replace}: "\uFFFD\uFFFD\uFFFD"
+"\xF0\x9F" UTF-8 {}: ["InvalidByteSequenceError", "incomplete \"\\xF0\\x9F\" on UTF-8", "\xF0\x9F", nil, true]
+"\xF0\x9F" UTF-8 {invalid: :replace, undef: :replace}: "\uFFFD"
+"\xC0\x80" UTF-8 {}: ["InvalidByteSequenceError", "\"\\xC0\" on UTF-8", "\xC0", nil, false]
+"\xC0\x80" UTF-8 {invalid: :replace, undef: :replace}: "\uFFFD\uFFFD"
+"\x81a" Windows-1252 {}: ["UndefinedConversionError", "\"\\x81\" from WINDOWS-1252 to UTF-8", nil, nil, nil]
+"\x81a" Windows-1252 {invalid: :replace, undef: :replace}: "�a"
+"a\x80b" US-ASCII {}: ["InvalidByteSequenceError", "\"\\x80\" on US-ASCII", "\x80", nil, false]
+"a\x80b" US-ASCII {invalid: :replace, undef: :replace}: "a�b"
+[:universal, "a\nb\nc\nd"]
+[:crlf, "a\r\r\nb\rc\r\nd"]
+[:cr, "a\r\rb\rc\rd"]
+[:lf, "a\nb\nc\nd"]
+"a\nb\nc\n"
+[97, 0, 13, 0, 10, 0]
+#<ArgumentError: unexpected value for newline option: nl>
+#<ArgumentError: unexpected value for xml option: nl>
+#<ArgumentError: unexpected value for newline option: x>
+#<ArgumentError: unexpected value for xml option: x>
+#<ArgumentError: unknown value for invalid character option>
+#<Encoding::UndefinedConversionError: U+00E9 from UTF-8 to US-ASCII>
+#<Encoding::UndefinedConversionError: U+00E9 from UTF-8 to US-ASCII>
+#<Encoding::UndefinedConversionError: U+00E9 from UTF-8 to US-ASCII>
+#<TypeError: no implicit conversion of Integer into String>
+#<ArgumentError: too big fallback string>
+#<ArgumentError: too big fallback string>
+#<Encoding::ConverterNotFoundError: code converter not found (UTF-8 to US-ASCII)>
+""
+#<TypeError: no implicit conversion of Integer into String>
+#<Encoding::UndefinedConversionError: U+00E9 to KOI8-R in conversion from ISO-8859-1 to UTF-8 to KOI8-R>
+#<Encoding::UndefinedConversionError: "\x81" to UTF-8 in conversion from WINDOWS-1252 to UTF-8 to KOI8-R>
+#<Encoding::UndefinedConversionError: U+00E9 to US-ASCII in conversion from UTF-16LE to UTF-8 to US-ASCII>
+"\"&#xE9;\""
+[34, 0, 233, 0, 38, 0, 113, 0, 117, 0, 111, 0, 116, 0, 59, 0, 38, 0, 108, 0, 116, 0, 59, 0, 34, 0]
+"?"
+#<Encoding:UTF-8>
+"é"
+"é\xFF"
+"é�"
+"é*"
+"\u00E9"
+#<TypeError: no implicit conversion of nil into String>
+#<TypeError: no implicit conversion of Integer into String>
+#<Encoding::CompatibilityError: ASCII incompatible encoding: UTF-16LE>
+#<FrozenError: can't modify frozen String: "é">
+#<Encoding:ISO-8859-1>
+#<Encoding:UTF-16 (dummy)>
+#<Encoding:Shift_JIS>
+["é", #<Encoding:UTF-8>, #<Encoding:US-ASCII>, "UTF-8"]
+["é", #<Encoding:UTF-8>, #<Encoding:KOI8-R>, "UTF-8"]
+#==#
+1: "\u00E91\u00E91"
+2: "\u00E91"
+3: "\u00E91"
+4: "Encoding::CompatibilityError: incompatible character encodings: UTF-8 and UTF-16LE"
+5: #<Encoding:UTF-16LE>
+6: "Encoding::CompatibilityError: incompatible character encodings: UTF-8 and UTF-16LE"
+7: "\u00E91\u00E91"
+8: true
+9: true
+10: 1
+11: false
+12: false
+13: false
+14: false
+15: nil
+16: -1
+17: "\u00E91ab"
+18: "Encoding::CompatibilityError: incompatible character encodings: UTF-16LE and UTF-8"
+19: "Encoding::CompatibilityError: incompatible character encodings: UTF-8 and UTF-16LE"
+20: "\u00E91\u00E9"
+21: "Encoding::CompatibilityError: incompatible character encodings: UTF-16LE and UTF-8"
+22: "\u00E91\u00E9"
+23: 6
+24: "\u00E9b"
+25: "cb"
+26: 1
+27: true
+28: true
+29: ["a", "b"]
+30: ["a", "b"]
+31: "AB"
+32: "AzB"
+33: "A"
+34: "zB"
+40: 3
+41: ["\x{93FA}", "\x{967B}", "a"]
+42: "a\x{967B}\x{93FA}"
+43: "\x{93FA}"
+44: "a"
+45: "\x{93FA}\x{967B}ax"
+46: "Encoding::CompatibilityError: incompatible character encodings: Shift_JIS and UTF-8"
+47: 2
+48: 2
+49: "\x{93FA}\x{967B}b"
+50: "\x{93FA}\x{967B}b"
+51: "\x{93FA}\x{967B}A"
+52: "日本a"
+53: "\x{C6FC}\x{CBDC}a"
+54: "\x{93FA}\x{967B}A"
+55: ["\x{93FA}", "\x{967B}", "a"]
+56: ["\x{93FA}", "\x{967B}", "a"]
+57: "\x{93FA}\x{967B}a***"
+58: "\x{93FA}\x{967B}b"
+59: 1
+60: "\x{93FA}\x{967B}b"
+61: "\"\\x{93FA}\\x{967B}a\""
+62: 1
+63: "\x{93FA}\x{967B}"
+70: 6
+71: "\xE9cole\x9C"
+72: "\xE9COLE\x9C"
+73: "\xC9cole\x9C"
+74: "\xF0\xD2\xC9\xD7\xC5\xD4"
+75: "ÉcoleŒ"
+76: "Привет"
+77: "П"
+78: 1
+79: "Encoding::CompatibilityError: incompatible character encodings: Windows-1252 and UTF-8"
+80: false
+81: 2
+82: "\xC9kole\x8C"
+83: "Encoding::CompatibilityError: Unicode Normalization not appropriate for Windows-1252"
+84: false
+90: "\x{93FA}\x{967B}a"
+91: #<Encoding:Shift_JIS>
+92: "\x04\bI\"\t\xE9\x001\x00\x06:\rencoding\"\rUTF-16LE"
+93: #<Encoding:EUC-JP>
+96: "\u3042"
+97: "\xE9"
+98: "\xE9"
+99: "\x{93FA}"
+101: 4
+102: [233, 0, 49, 0]
+103: "\xE9\x001\x00"
+104: true
+105: "é1"
+106: nil
+107: 0
+108: 12
+109: "  \u00E91  "
+110: ["\u00E91"]
+111: ["a\n", "b"]
+112: "a\nb"
+113: "a"
+114: ["a", ",", "b"]
+115: "b"
+116: "cb"
+117: 1
+118: "ab"
+120: "\"日本a\""
+121: "\"é1\""
+122: #<Encoding:Shift_JIS>
+130: "é\n"
+131: "\xE9\n"
+132: "é\n"
+133: "\xE9\x00"
+134: "é"
+135: "\x93\xFA\x96{\n"
+136: ["日本\n"]
+137: "\xE9"
+138: [#<Encoding:Windows-1252>, nil, "\xE9"]
+#==#
+1: ["a\r\n", "bé\n", "c"]
+2: ["a", "bé", "c"]
+3: ["a\r\n", "b", "\u00E9", "\n"]
+4: "ArgumentError: ASCII incompatible encoding needs binmode"
+5: ["a", "\r", "\n", "b", "é", "\n", "c"]
+6: ["\x{C6FC}", "\x{CBDC}\n", "\x{B8EC}"]
+7: ["日本\n", "語"]
+8: "Encoding::UndefinedConversionError: U+00E9 from UTF-8 to US-ASCII"
+9: "Encoding::UndefinedConversionError: \"\\xFF\" from ASCII-8BIT to UTF-8"
+10: "\xC3\xA9\xFFx\x00"
+11: "\xE9\n\xFC\n1\na\xE9\xF61\xE4"
+12: "\x00\xE9\x00\n"
+13: "1-2-é--a"
+14: "aé"
+15: "Encoding::CompatibilityError: incompatible character encodings: BINARY (ASCII-8BIT) and UTF-8"
+16: false
+19: #<Encoding:BINARY (ASCII-8BIT)>
+20: #<Encoding:BINARY (ASCII-8BIT)>
+22: #<Encoding:UTF-8>
+23: #<Encoding:UTF-8>
+24: #<Encoding:BINARY (ASCII-8BIT)>
+25: #<Encoding:BINARY (ASCII-8BIT)>
+26: "Encoding::CompatibilityError: incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)"
+27: "Object1.5"
+28: #<Encoding:Shift_JIS>
+30: [66, 48]
+31: "RangeError: invalid codepoint 0x12C in Windows-1252"
+32: "RangeError: invalid codepoint 0x93 in Shift_JIS"
+33: "RangeError: invalid codepoint 0x9320 in Shift_JIS"
+34: "RangeError: invalid codepoint 0xD800 in UTF-16LE"
+35: "RangeError: -1 out of char range"
+36: "RangeError: 1114112 out of char range"
+37: #<Encoding:EUC-JP>
+38: "é"
+39: "RangeError: 4886718345 out of char range"
+40: "RangeError: invalid codepoint 0x100 in US-ASCII"
+41: "RangeError: invalid codepoint 0x12C in ASCII-8BIT"
+50: ["a", "é\n"]
+51: "Ã©"
+52: "CAFÉ"
+53: "café"
+54: ""
+55: "a b"
+56: "é&lt;"
+57: [0, 233]
+58: [255, 254, 97, 0]
+60: #<Encoding:UTF-8>
+61: ["\u00E9", "\u00E9", 233]
+62: 2
+63: "b"
+64: ["ab", "cd"]
+65: "\u00E9"
+66: "a\uFFFD"
+67: "aaa"
+68: 3
+#==#
+#<Encoding::CompatibilityError: incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)>
+#<Encoding::CompatibilityError: incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)>
+#<Encoding::CompatibilityError: incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)>
+#<Encoding:UTF-8>
+#<Encoding:BINARY (ASCII-8BIT)>
+#<Encoding:BINARY (ASCII-8BIT)>
+#<Encoding:UTF-8>
+#<Encoding:UTF-8>
+#<Encoding:BINARY (ASCII-8BIT)>
+#<Encoding:BINARY (ASCII-8BIT)>
+#<Encoding:UTF-8>
+#<Encoding:BINARY (ASCII-8BIT)>
+#<Encoding:BINARY (ASCII-8BIT)>
+#<Encoding:BINARY (ASCII-8BIT)>

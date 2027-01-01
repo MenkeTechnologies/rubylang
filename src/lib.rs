@@ -43,6 +43,8 @@ pub mod socket;
 pub mod stringio;
 pub mod thread;
 pub mod tiers;
+mod transcode;
+mod transcode_table;
 pub mod unicode_tables;
 
 pub use embed::run_program;

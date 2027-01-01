@@ -9936,6 +9936,28 @@ impl RubyHost {
     pub fn is_binary_string(&self, v: &Value) -> bool {
         self.string_encoding(v) == Some("ASCII-8BIT")
     }
+    /// `is_ascii_string`: whether the String `v` holds ASCII characters only,
+    /// which no String does under an encoding that spells them differently.
+    pub fn string_ascii_only(&self, v: &Value) -> bool {
+        match self.rstr(v) {
+            Some(s) => s.is_ascii_only(),
+            None => self.str_ref(v).map_or(true, |s| s.is_ascii()),
+        }
+    }
+    /// Whether two Strings of different encodings cannot be joined
+    /// (`enc_compatible_latter`): an empty one yields, and so does an ASCII-only
+    /// one unless the other's encoding does not spell ASCII.
+    fn encodings_clash(&self, a: &Value, b: &Value) -> bool {
+        let (Some(x), Some(y)) = (self.rstr(a), self.rstr(b)) else {
+            return false;
+        };
+        let superset = |s: &RStr| s.encoding().map_or(true, ascii_superset);
+        !x.bytes().is_empty()
+            && !y.bytes().is_empty()
+            && (!superset(x)
+                || !superset(y)
+                || !(self.string_ascii_only(a) || self.string_ascii_only(b)))
+    }
     /// Give the freshly built String `out` the encoding of the String `src` it
     /// was derived from — the `String#+` / `String#*` half of the rule
     /// `dispatch_string` applies to method results.
@@ -9978,13 +10000,11 @@ impl RubyHost {
     /// "abc".b + "é"    # => "abcé"   — the receiver is ASCII, so it yields
     /// ```
     pub fn check_encoding_compatible(&mut self, a: &Value, b: &Value) -> Result<(), String> {
-        let a_wide = self.as_str(a).map(|s| !s.is_ascii()).unwrap_or(false);
-        let b_wide = self.as_str(b).map(|s| !s.is_ascii()).unwrap_or(false);
-        if !(a_wide && b_wide) {
-            return Ok(());
-        }
         let (ae, be) = (self.string_encoding(a), self.string_encoding(b));
         if ae == be {
+            return Ok(());
+        }
+        if !self.encodings_clash(a, b) {
             return Ok(());
         }
         let name = |e: Option<&'static str>| match e {
@@ -10024,11 +10044,11 @@ impl RubyHost {
         src_ascii: bool,
         other: Option<&Value>,
     ) -> Option<&'static str> {
-        if !src_ascii {
+        if !(src_ascii && self.string_ascii_only(src)) {
             self.string_encoding(src)
         } else {
             let other_decides = match other {
-                Some(o) => !self.as_str(o).map(|s| s.is_ascii()).unwrap_or(true),
+                Some(o) => !self.string_ascii_only(o),
                 None => !out_ascii,
             };
             match (other_decides, other) {
@@ -10580,7 +10600,7 @@ impl RubyHost {
                 // form from the encoding, so `#inspect` has to consult the tag.
                 Some(RObj::Str(RStr::Text(s))) => inspect_string(&s),
                 Some(RObj::Str(RStr::Bytes(b, BROKEN_UTF8))) => inspect_broken_utf8(&b),
-                Some(RObj::Str(s)) => inspect_string_bytes(&s.view()),
+                Some(RObj::Str(RStr::Bytes(b, enc))) => inspect_encoded(&b, enc),
                 Some(RObj::Symbol(s)) => {
                     if plain_symbol_name(&s) {
                         format!(":{s}")
@@ -11043,7 +11063,7 @@ impl RubyHost {
             Value::Str(s) => RKey::Str(s.to_string()),
             Value::Obj(_) => match self.obj(v) {
                 Some(RObj::Str(s)) => match s.encoding() {
-                    Some(enc) if !s.bytes().is_ascii() => RKey::ByteStr(s.view().into_owned(), enc),
+                    Some(enc) if !s.is_ascii_only() => RKey::ByteStr(s.view().into_owned(), enc),
                     _ => RKey::Str(s.view().into_owned()),
                 },
                 Some(RObj::Symbol(s)) => RKey::Sym(s.clone()),
@@ -12141,7 +12161,9 @@ impl RubyHost {
                     // `"\xff" == "\xff".b` are both false.
                     (Some(RObj::Str(x)), Some(RObj::Str(y))) => {
                         x.bytes() == y.bytes()
-                            && (x.bytes().is_ascii() || x.encoding() == y.encoding())
+                            && (x.encoding() == y.encoding()
+                                || x.bytes().is_empty()
+                                || (x.is_ascii_only() && y.is_ascii_only()))
                     }
                     (Some(RObj::Symbol(x)), Some(RObj::Symbol(y))) => x == y,
                     (Some(RObj::Array(x)), Some(RObj::Array(y))) => {
@@ -12452,6 +12474,56 @@ fn inspect_units(units: impl Iterator<Item = Result<char, u8>>) -> String {
             c => out.push(c),
         }
     }
+    out.push('"');
+    out
+}
+
+/// Whether the encoding `name` spells the ASCII characters as ASCII.
+pub(crate) fn ascii_superset(name: &str) -> bool {
+    encoding_info(name).map_or(true, |info| info.ascii_compatible)
+}
+
+/// `String#inspect` of bytes under a non-UTF-8 encoding: ASCII characters as
+/// themselves, any other as its code point (`\u00E9` in a Unicode encoding,
+/// `\x{93FA}` or `\xE9` in another), a byte that is no character as `\xNN`.
+fn inspect_encoded(bytes: &[u8], enc: &str) -> String {
+    use crate::transcode::{code_of, Codec, Unit};
+    let codec = match Codec::of(enc) {
+        Some(codec)
+            if !matches!(codec, Codec::Marked { .. })
+                && !(codec.single_byte() && ascii_superset(enc)) =>
+        {
+            codec
+        }
+        _ => return inspect_string_bytes(&crate::rstr::bytes_to_latin1(bytes)),
+    };
+    let mut out = String::from("\"");
+    let mut ascii = String::new();
+    let flush = |ascii: &mut String, out: &mut String| {
+        let quoted = inspect_string_bytes(ascii);
+        out.push_str(&quoted[1..quoted.len() - 1]);
+        ascii.clear();
+    };
+    for (unit, raw) in codec.units(bytes) {
+        if let Unit::Char(c @ ('\x07'..='\r' | '\x1b' | ' '..='\x7f'), _) = unit {
+            ascii.push(c);
+            continue;
+        }
+        flush(&mut ascii, &mut out);
+        match unit {
+            Unit::Char(c, _) if codec.is_unicode() => match u32::from(c) {
+                c @ 0..=0xFFFF => out.push_str(&format!("\\u{c:04X}")),
+                c => out.push_str(&format!("\\u{{{c:X}}}")),
+            },
+            Unit::Char(..) | Unit::Undefined(_) if raw.len() > 1 => {
+                out.push_str(&format!("\\x{{{:X}}}", code_of(raw)));
+            }
+            _ => raw
+                .iter()
+                .for_each(|b| out.push_str(&format!("\\x{b:02X}"))),
+        }
+    }
+    flush(&mut ascii, &mut out);
     out.push('"');
     out
 }
