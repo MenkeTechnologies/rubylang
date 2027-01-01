@@ -9307,7 +9307,7 @@ JSON::Ext::Generator
 14: {year: 2024, month: 2, day: 29, yday: 60, wday: 4, hour: 12, min: 30, sec: 15, sec_fraction: (1/2), zone: "+09:00"}
 15: #<DateTime: 2020-01-02T03:04:05+09:00 ((2458850j,65045s,123000000n),+32400s,2299161j)>
 16: 10
-17: #<DateTime: 2026-06-01T00:00:00+00:00 ((2461193j,0s,0n),+0s,2299161j)>
+17: "Date::Error: invalid date"
 18: "Date::Error: invalid date"
 19: #<DateTime: 2020-01-02T00:00:00+00:00 ((2458851j,0s,0n),+0s,2299161j)>
 20: #<DateTime: 2020-01-01T23:59:59+00:00 ((2458850j,86399s,0n),+0s,2299161j)>

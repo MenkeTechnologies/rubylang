@@ -9564,7 +9564,7 @@ t(9){ [DT.new_offset,DT.new_offset("-05:00"),DT.new_offset(Rational(1,24))] }
 t(10){ [DT+1,DT+0.5,DT+Rational(1,86400),DT>>1,DT<<1,DT.next_year,DT.prev_day(3),DT.next_month(12)] }
 t(11){ [DT.to_time,DT.to_date,DT.to_datetime.equal?(DT),DT.cweek,DT.cwyear,DT.yday,DT.saturday?,DT.leap?,DT.julian?] }
 t(12){ DT.deconstruct_keys([:year,:hour,:zone,:foo]) }; t(13){ D1.deconstruct_keys(nil) }; t(14){ DT.deconstruct_keys(nil) }
-t(15){ DateTime.parse("2020-01-02T03:04:05.123+09:00") }; t(16){ DateTime.parse("10:20") .hour}; t(17){ DateTime.parse("junk") }; t(18){ DateTime.new(2020,1,1,25) }; t(19){ DateTime.new(2020,1,1,24) }; t(20){ DateTime.new(2020,1,1,-1,-1,-1) }
+t(15){ DateTime.parse("2020-01-02T03:04:05.123+09:00") }; t(16){ DateTime.parse("10:20") .hour}; t(17){ DateTime.parse("xyzzy") }; t(18){ DateTime.new(2020,1,1,25) }; t(19){ DateTime.new(2020,1,1,24) }; t(20){ DateTime.new(2020,1,1,-1,-1,-1) }
 t(21){ DateTime.strptime("2001-02-03T04:05:06+07:00","%Y-%m-%dT%H:%M:%S%z") }; t(22){ DateTime.strptime("-1","%s") }; t(23){ DateTime.strptime("2001-02-03 x","%Y-%m-%d") }; t(24){ Date.strptime("2001-02-03 x","%Y-%m-%d") }
 t(25){ DateTime.iso8601("20200102T030405Z") }; t(26){ DateTime.httpdate("Sat, 3 Feb 2001 00:00:00 GMT") }; t(27){ DateTime.httpdate("Sat, 03 Feb 2001 00:00:00 GMT") }; t(28){ DateTime.rfc2822("Sat, 3 Feb 2001 00:00:00 +0700") }; t(29){ DateTime.jisx0301("H13.02.03T04:05:06+07:00") }; t(30){ DateTime.rfc3339("2001-02-03T04:05:06.5-07:00") }
 t(31){ Time.at(0,in:"+02:00").to_datetime }; t(32){ Time.utc(2020,1,2).to_date }; t(33){ x=Time.utc(2020); x.to_time.equal?(x) }
