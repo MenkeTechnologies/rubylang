@@ -2393,6 +2393,14 @@ fn ivar_name_arg(arg: &Value) -> Result<String, String> {
 /// Core classes whose `respond_to?` answers from MRI's method table plus the
 /// program's own reopenings (see the `respond_to?` arm).
 const ACCURATE_RESPOND_CLASSES: &[&str] = &[
+    "Time",
+    "Proc",
+    "Method",
+    "UnboundMethod",
+    "Enumerator",
+    "Enumerator::Lazy",
+    "Enumerator::Chain",
+    "Enumerator::ArithmeticSequence",
     "Integer",
     "Float",
     "Rational",
@@ -2650,7 +2658,7 @@ fn check_builtin_arity(
     let Some((min, max, expected, block_min, block_max, block_expected, keywords)) =
         crate::arity_table::arg_shape(owner, name)
     else {
-        return Ok(());
+        return check_declared_arity(owner, name, args.len());
     };
     // A shape of -1 was never measured, which means nothing is known and nothing
     // is checked. With a block that applies to either half: the union of a known
@@ -2694,6 +2702,182 @@ fn check_builtin_arity(
         "ArgumentError",
         &format!("wrong number of arguments (given {given}, expected {expected})"),
     ))
+}
+
+/// The count check for a method whose accepted range was not measured but whose
+/// declared arity is fixed (`Array#compact`).
+fn check_declared_arity(owner: &str, name: &str, given: usize) -> Result<(), String> {
+    match crate::arity_table::lookup(owner, name) {
+        Some((_, arity, "")) if arity >= 0 && arity as usize != given => Err(raise_exc(
+            "ArgumentError",
+            &format!("wrong number of arguments (given {given}, expected {arity})"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What a built-in method's C body converts each positional argument to, one
+/// letter per argument with `*` repeating the last: `i` `NUM2LONG`, `n` that or
+/// nil, `N` that or nil or a Range, `I` that or whatever else indexes, `s` `StringValue`, `S` that or nil, `r` that
+/// or a Regexp, `R` `get_pat` or nil, `y` that or a Symbol or nil, `a`
+/// `to_ary`, `h` `to_hash`, `.` anything. Methods that already convert in their
+/// own body are not listed.
+fn arg_conversions(owner: &str, name: &str, block: bool) -> Option<&'static str> {
+    Some(match (owner, name) {
+        (
+            "Array",
+            "at" | "delete_at" | "first" | "last" | "take" | "drop" | "rotate" | "rotate!",
+        ) => "i",
+        ("Array", "combination" | "repeated_combination" | "repeated_permutation") => "i",
+        ("Array", "permutation" | "cycle" | "flatten" | "flatten!" | "max" | "min") => "n",
+        ("Array", "insert") => "i.*",
+        ("Array", "concat" | "product" | "union" | "difference" | "intersection") => "a*",
+        ("Array", "replace" | "intersect?" | "-" | "&" | "|") => "a",
+        ("Array", "join") => "S",
+        ("Array", "pack") => "s",
+        ("Array", "fill") if block => "Nn",
+        ("Array", "values_at") => "I*",
+        ("Array" | "String", "[]" | "slice") => "Ii",
+        ("String", "byteslice") => "Ni",
+        ("String", "sub" | "sub!" | "gsub" | "gsub!" | "scan") => "R",
+        ("Array", "fill") => ".Nn",
+        ("Enumerable", "first" | "take" | "drop" | "each_slice" | "each_cons") => "i",
+        ("Enumerable", "max" | "min" | "cycle") => "n",
+        ("Range", "first" | "last") => "i",
+        ("String", "center" | "ljust" | "rjust" | "insert") => "is",
+        ("String", "index" | "rindex" | "byteindex" | "byterindex") => "r",
+        ("String", "start_with?") => "r*",
+        ("String", "split") => "R",
+        ("Regexp", "=~") => "y",
+        ("String", "tr" | "tr_s") => "ss",
+        (
+            "String",
+            "count" | "delete" | "delete!" | "squeeze" | "squeeze!" | "prepend" | "end_with?",
+        ) => "s*",
+        (
+            "String",
+            "include?" | "delete_prefix" | "delete_suffix" | "delete_prefix!" | "delete_suffix!",
+        ) => "s",
+        ("String", "crypt" | "unpack" | "unpack1" | "replace" | "upto") => "s",
+        ("String", "to_i" | "sum" | "getbyte") => "i",
+        ("String", "setbyte") => "ii",
+        ("Integer", "round" | "floor" | "ceil" | "truncate") => "i",
+        ("Float", "round" | "floor" | "ceil" | "truncate") => "i",
+        ("Hash", "merge" | "merge!" | "update") => "h*",
+        ("Hash", "transform_keys" | "transform_keys!") | ("Enumerable", "tally") => "h",
+        _ => return None,
+    })
+}
+
+/// The arguments converted as [`arg_conversions`] says, or `None` when every one
+/// is already of the class its position wants.
+fn convert_args(
+    recv: &Value,
+    name: &str,
+    args: &[Value],
+    block: bool,
+) -> Result<Option<Vec<Value>>, String> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    // `cycle(nil)`, `max(nil)` and `split(nil)` are the call without an argument.
+    if matches!(args, [Value::Undef])
+        && matches!(
+            name,
+            "max" | "min" | "cycle" | "split" | "permutation" | "flatten" | "flatten!"
+        )
+        && !matches!(recv, Value::Undef)
+    {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(spec) = with_host(|h| h.builtin_owner(recv, name))
+        .and_then(|owner| arg_conversions(owner, name, block))
+    else {
+        return Ok(None);
+    };
+    let (kinds, repeats) = match spec.strip_suffix('*') {
+        Some(k) => (k.as_bytes(), true),
+        None => (spec.as_bytes(), false),
+    };
+    let mut out: Option<Vec<Value>> = None;
+    for (i, arg) in args.iter().enumerate() {
+        // Keywords are not positional, and after a Regexp comes a group name.
+        if with_host(|h| h.is_kwargs(arg) || (i > 0 && h.is_a(&args[0], "Regexp"))) {
+            break;
+        }
+        let Some(&kind) = kinds.get(i).or(if repeats { kinds.last() } else { None }) else {
+            break;
+        };
+        if let Some(v) = convert_arg(kind, arg)? {
+            out.get_or_insert_with(|| args.to_vec())[i] = v;
+        }
+    }
+    Ok(out)
+}
+
+/// One argument under an [`arg_conversions`] letter; `None` leaves it as it is.
+fn convert_arg(kind: u8, v: &Value) -> Result<Option<Value>, String> {
+    let (class, method) = match kind {
+        b'i' | b'n' | b'N' | b'I' => ("Integer", "to_int"),
+        b's' | b'S' | b'r' | b'R' | b'y' => ("String", "to_str"),
+        b'a' => ("Array", "to_ary"),
+        b'h' => ("Hash", "to_hash"),
+        _ => return Ok(None),
+    };
+    let fits = with_host(|h| match kind {
+        _ if h.is_a(v, class) => true,
+        b'i' => matches!(v, Value::Float(_)),
+        b'I' => h.object_class(v).is_none() && !matches!(v, Value::Undef | Value::Bool(_)),
+        b'n' => matches!(v, Value::Float(_) | Value::Undef),
+        b'N' => matches!(v, Value::Float(_) | Value::Undef) || h.is_a(v, "Range"),
+        b'S' => matches!(v, Value::Undef),
+        b'r' => h.is_a(v, "Regexp"),
+        b'R' => matches!(v, Value::Undef) || h.is_a(v, "Regexp"),
+        b'y' => matches!(v, Value::Undef) || h.as_symbol(v).is_some(),
+        _ => false,
+    });
+    if fits {
+        return Ok(None);
+    }
+    if class == "Integer" && with_host(|h| h.as_rational(v)).is_some() {
+        return dispatch(v, "to_i", &[], None).map(Some);
+    }
+    if !defines_own(v, method) {
+        return Err(if kind == b'R' {
+            let named = conv_operand_name(v);
+            raise_exc(
+                "TypeError",
+                &format!("wrong argument type {named} (expected Regexp)"),
+            )
+        } else if matches!(kind, b'i' | b'I') && matches!(v, Value::Undef) {
+            raise_exc("TypeError", "no implicit conversion from nil to integer")
+        } else {
+            conv_error(v, class)
+        });
+    }
+    let r = dispatch(v, method, &[], None)?;
+    let (from, got, ok) = with_host(|h| (h.class_of(v), h.class_of(&r), h.is_a(&r, class)));
+    if ok {
+        Ok(Some(r))
+    } else {
+        Err(raise_exc(
+            "TypeError",
+            &format!("can't convert {from} to {class} ({from}#{method} gives {got})"),
+        ))
+    }
+}
+
+/// The native operation behind a binary operator method.
+fn native_op(name: &str) -> fusevm::NumOp {
+    match name {
+        "+" => fusevm::NumOp::Add,
+        "-" => fusevm::NumOp::Sub,
+        "*" => fusevm::NumOp::Mul,
+        "<" => fusevm::NumOp::Lt,
+        ">" => fusevm::NumOp::Gt,
+        "<=" => fusevm::NumOp::Le,
+        _ => fusevm::NumOp::Ge,
+    }
 }
 
 /// Run the copy hook a `dup`/`clone` of a USER object fires: `specific`
@@ -3024,6 +3208,18 @@ fn dispatch_resolved(
     // Past this point no user-written method can claim the call, so it is a
     // built-in and its argument count is the reference interpreter's to judge.
     check_builtin_arity(recv, name, args, block.as_ref())?;
+    let converted = convert_args(recv, name, args, block.is_some())?;
+    let args = converted.as_deref().unwrap_or(args);
+    if let [b] = args {
+        if let Some(r) = coerced_binary(recv, name, b) {
+            return r;
+        }
+        // A Rational divided by, or a number `fdiv`ed by, what is not a number.
+        if matches!(name, "fdiv" | "/" | "%" | "quo") && is_core_number(recv) && !is_core_number(b)
+        {
+            return Err(coerce_bit_operand(recv, b));
+        }
+    }
     // Universal methods available on every object.
     match name {
         // Argless `to_s` is the universal default; `to_s(base)` etc. fall through
@@ -3151,36 +3347,38 @@ fn dispatch_resolved(
                 let hit = dispatch_regexp(recv, "=~", args, None)?;
                 return Ok(Value::Bool(!matches!(hit, Value::Undef)));
             }
-            if let Some((lo, hi, excl)) = with_host(|h| h.as_range(recv)) {
-                let n = as_i(&args[0]);
-                // An ENDLESS range stores its open end as `i64::MAX`, and the
-                // inclusive `hi + 1` overflowed it — a PANIC that took the whole
-                // interpreter down on `case n when (4..)` and on the `in 4..`
-                // pattern, where MRI just answers true. There is no bound to step
-                // past, so there is nothing to compute.
-                let below = if hi == crate::host::RANGE_ENDLESS {
-                    true
-                } else if excl {
-                    n < hi
-                } else {
-                    n <= hi
-                };
-                return Ok(Value::Bool(n >= lo && below));
+            if let (Some((lo, hi, excl)), Value::Int(n)) =
+                (with_host(|h| h.as_range(recv)), &args[0])
+            {
+                // An endless range stores its open end as `i64::MAX`, so an
+                // exclusive bound never applies to it.
+                let below = hi == crate::host::RANGE_ENDLESS || *n < hi || (!excl && *n == hi);
+                return Ok(Value::Bool(*n >= lo && below));
             }
-            if let Some((lo, hi, excl)) = with_host(|h| h.as_float_range(recv)) {
-                let x = as_f(&args[0]);
-                return Ok(Value::Bool(if excl {
-                    x >= lo && x < hi
-                } else {
-                    x >= lo && x <= hi
-                }));
-            }
-            // A String or object Range is `cover?` too (MRI `range_eqq`), so
-            // `case "c" when "a".."z"` and a Comparable endpoint range match.
-            if with_host(|h| h.is_str_or_obj_range(recv)) {
+            // Every other Range is `cover?` (MRI `range_eqq`), so `case "c" when
+            // "a".."z"` and a Comparable endpoint range match, and a value the
+            // endpoints do not compare with is simply outside.
+            if with_host(|h| h.is_a(recv, "Range")) {
+                if with_host(|h| h.is_a(&args[0], "Range")) {
+                    return Ok(Value::Bool(false));
+                }
                 return dispatch(recv, "cover?", args, None);
             }
+            // `Set#===` is membership.
+            if with_host(|h| h.as_set(recv).is_some()) {
+                return Ok(Value::Bool(with_host(|h| h.set_contains(recv, &args[0]))));
+            }
+            // `Kernel#===` asks the receiver's own `==`.
+            if defines_own(recv, "==") {
+                let r = dispatch(recv, "==", args, None)?;
+                return Ok(Value::Bool(with_host(|h| h.truthy(&r))));
+            }
             return Ok(Value::Bool(with_host(|h| h.eq_values(recv, &args[0]))));
+        }
+        "is_a?" | "kind_of?" | "instance_of?"
+            if with_host(|h| h.classref_name(&args[0]).is_none()) =>
+        {
+            return Err(raise_exc("TypeError", "class or module required"));
         }
         "is_a?" | "kind_of?" => {
             let cls = name_of(&args[0]);
@@ -3280,6 +3478,34 @@ fn dispatch_resolved(
         "~" if args.is_empty() && matches!(recv, Value::Int(_)) => {
             let Value::Int(n) = recv else { unreachable!() };
             return Ok(Value::Int(!n));
+        }
+        // The binary operators whose only implementation is the native op, sent
+        // by name (`send(:+, x)`, `inject(:+)`, `method(:<)`).
+        "+" | "*" if args.len() == 1 && with_host(|h| h.array_len(recv).is_some()) => {
+            return with_host(|h| h.num_op(native_op(name), recv, &args[0]));
+        }
+        "<" | "<=" | ">" | ">="
+            if args.len() == 1
+                && with_host(|h| {
+                    h.as_symbol(recv).is_some() || h.classref_name(recv).is_some()
+                }) =>
+        {
+            return with_host(|h| h.num_op(native_op(name), recv, &args[0]));
+        }
+        // `Object#<=>`, which Range and Struct inherit: 0 for a pair that is
+        // `==`, nil otherwise.
+        "<=>"
+            if args.len() == 1
+                && with_host(|h| {
+                    h.is_a(recv, "Range")
+                        || h.object_class(recv).is_some_and(|c| h.is_struct_class(&c))
+                }) =>
+        {
+            return Ok(if with_host(|h| h.eq_values(recv, &args[0])) {
+                Value::Int(0)
+            } else {
+                Value::Undef
+            });
         }
         // `BasicObject#!`: the negated truthiness of the receiver.
         "!" if args.is_empty() => {
@@ -3990,6 +4216,8 @@ fn dispatch_resolved(
                 // Neither do the classes whose own methods `arity_table` lists.
                 let permissive = with_host(|h| h.is_builtin_class(&cname))
                     && !crate::arity_table::lists_singleton(&cname)
+                    && crate::arity_table::ancestry(&cname).is_none()
+                    && !crate::arity_table::is_module(&cname)
                     && !matches!(cname.as_str(), "BasicObject" | "Object");
                 return Ok(Value::Bool(permissive));
             }
@@ -4024,6 +4252,12 @@ fn dispatch_resolved(
                 "to_str" => return Ok(Value::Bool(with_host(|h| h.is_a(recv, "String")))),
                 "to_int" => return Ok(Value::Bool(with_host(|h| h.is_a(recv, "Integer")))),
                 "to_ary" => return Ok(Value::Bool(with_host(|h| h.is_a(recv, "Array")))),
+                // What `require "date"` adds to Time.
+                "to_time" | "to_date" | "to_datetime"
+                    if with_host(|h| h.as_time(recv).is_some()) =>
+                {
+                    return Ok(Value::Bool(with_host(|h| h.builtin_lib_loaded("date"))))
+                }
                 "to_hash" => return Ok(Value::Bool(with_host(|h| h.is_a(recv, "Hash")))),
                 // String-only encoding/mutation surface — gems probe these to tell
                 // a String from any other value (sinatra's `force_encoding` walks
@@ -7740,6 +7974,10 @@ pub(crate) fn to_int(v: &Value) -> Result<i64, String> {
             "TypeError",
             "no implicit conversion from nil to integer",
         )),
+        _ if defines_own(v, "to_int") => match convert_arg(b'i', v)? {
+            Some(i) => to_int(&i),
+            None => Ok(as_i(v)),
+        },
         // A BigInt is a heap object but still an integer.
         _ => int_arg(v).ok_or_else(|| {
             // A bignum IS an Integer, so "no implicit conversion of Integer
@@ -9064,6 +9302,9 @@ fn dispatch_number(
                 }
             }
             Ok(recv.clone())
+        }
+        "upto" | "downto" if !is_core_number(&args[0]) => {
+            Err(with_host(|h| h.cmp_failed(recv, &args[0])))
         }
         "upto" => own_enum(
             iter_int_range(recv, as_i(&args[0]), 1, &block),
@@ -15088,6 +15329,13 @@ fn dispatch_array(
                         }
                     }
                     other => {
+                        if !matches!(other, Value::Bool(_) | Value::Undef) {
+                            let named = conv_operand_name(&other);
+                            return Err(raise_exc(
+                                "TypeError",
+                                &format!("wrong argument type {named} (must be numeric, true, false or nil)"),
+                            ));
+                        }
                         if with_host(|h| h.truthy(&other)) {
                             satisfied = Some(mid);
                             hi = mid;
@@ -15853,7 +16101,10 @@ fn dispatch_array(
             // Symbol form: `inject(:+)` / `reduce(init, :+)` — send the operator
             // (or method) symbol between the accumulator and each element.
             if block.is_none() {
-                if let Some(op) = args.last().and_then(|a| with_host(|h| h.as_symbol(a))) {
+                if let Some(op) = args
+                    .last()
+                    .and_then(|a| with_host(|h| h.as_symbol(a).or_else(|| h.as_str(a))))
+                {
                     let mut items = arr.iter();
                     let mut acc = if args.len() >= 2 {
                         args[0].clone()
@@ -15867,6 +16118,13 @@ fn dispatch_array(
                         acc = reduce_sym(&acc, &op, x)?;
                     }
                     return Ok(acc);
+                }
+                if let Some(op) = args.last() {
+                    let shown = inspect_of(op)?;
+                    return Err(raise_exc(
+                        "TypeError",
+                        &format!("{shown} is not a symbol nor a string"),
+                    ));
                 }
             }
             let mut acc = args.first().cloned();
@@ -16012,19 +16270,33 @@ fn dispatch_array(
                 .skip(checked_size(&args[0], 0, "attempt to drop negative size")?)
                 .collect(),
         )),
+        // `tally(hash)` adds to the counts `hash` already holds and answers it.
         "tally" => {
-            let mut counts: IndexMap<RKey, i64> = IndexMap::new();
+            let into = args.first();
+            if let Some(h) = into {
+                frozen_guard(h, "[]=", &["[]="])?;
+            }
+            let mut counts = into
+                .and_then(|h| with_host(|host| host.as_hash(h)))
+                .unwrap_or_default();
             for x in &arr {
                 let key = with_host(|h| h.value_to_key(x));
-                *counts.entry(key).or_insert(0) += 1;
+                match counts.entry(key).or_insert(Value::Int(0)) {
+                    Value::Int(n) => *n += 1,
+                    other => {
+                        let named = conv_operand_name(other);
+                        return Err(raise_exc(
+                            "TypeError",
+                            &format!("wrong argument type {named} (expected Integer)"),
+                        ));
+                    }
+                }
             }
-            Ok(with_host(|h| {
-                let m: IndexMap<RKey, Value> = counts
-                    .into_iter()
-                    .map(|(k, n)| (k, Value::Int(n)))
-                    .collect();
-                h.new_hash(m)
-            }))
+            let counted = with_host(|h| h.new_hash(counts));
+            match into {
+                Some(h) => dispatch(h, "replace", &[counted], None),
+                None => Ok(counted),
+            }
         }
         "each_with_object" => {
             // The memo is required — MRI raises rather than defaulting it, and
@@ -16061,6 +16333,9 @@ fn dispatch_array(
                     // as an empty array padded the rows with nil instead.
                     if let Some(v) = with_host(|h| h.as_array(a)) {
                         return Ok(v);
+                    }
+                    if defines_own(a, "to_ary") {
+                        return to_array_type(a);
                     }
                     // Any enumerable (Hash, Range, Set, Enumerator) lends its
                     // first `arr.len()` elements; only that many are needed,
@@ -23992,6 +24267,23 @@ const SET_MUTATORS: &[&str] = &[
     "compare_by_identity",
 ];
 
+/// The elements of a set operation's other operand.
+fn set_operand(v: &Value, needs_set: bool) -> Result<Vec<Value>, String> {
+    if let Some(items) = with_host(|h| h.as_set(v)) {
+        return Ok(items);
+    }
+    if needs_set {
+        return Err(raise_exc("ArgumentError", "value must be a set"));
+    }
+    if let Some(items) = with_host(|h| h.as_array(v)) {
+        return Ok(items);
+    }
+    if !with_host(|h| h.is_a(v, "Enumerable")) {
+        return Err(raise_exc("ArgumentError", "value must be enumerable"));
+    }
+    to_array_type(&dispatch(v, "to_a", &[], None)?)
+}
+
 fn dispatch_set(
     recv: &Value,
     name: &str,
@@ -24000,12 +24292,13 @@ fn dispatch_set(
 ) -> Result<Value, String> {
     frozen_guard(recv, name, SET_MUTATORS)?;
     let items = with_host(|h| h.as_set(recv).unwrap_or_default());
-    // The other operand's elements, for set-algebra methods.
-    let other = || -> Vec<Value> {
-        args.first()
-            .and_then(|v| with_host(|h| h.as_set(v)).or_else(|| with_host(|h| h.as_array(v))))
-            .unwrap_or_default()
-    };
+    // The other operand's elements, for the set-algebra methods: any Enumerable,
+    // or for the comparisons a Set only.
+    let needs_set = matches!(
+        name,
+        "subset?" | "<=" | "superset?" | ">=" | "proper_subset?" | "<" | "proper_superset?" | ">"
+    );
+    let other = || set_operand(args.first().unwrap_or(&Value::Undef), needs_set);
     match name {
         "add" | "<<" => {
             with_host(|h| h.set_add(recv, args[0].clone()));
@@ -24039,19 +24332,21 @@ fn dispatch_set(
         "to_a" | "to_ary" | "entries" => Ok(new_arr(items)),
         "to_set" | "dup" | "clone" => Ok(with_host(|h| h.new_set(items))),
         "merge" => {
-            for v in other() {
-                with_host(|h| h.set_add(recv, v));
+            for e in args {
+                for v in set_operand(e, false)? {
+                    with_host(|h| h.set_add(recv, v));
+                }
             }
             Ok(recv.clone())
         }
         // Set algebra — build a fresh Set.
         "union" | "|" | "+" | "merge_new" => {
             let mut all = items.clone();
-            all.extend(other());
+            all.extend(other()?);
             Ok(with_host(|h| h.new_set(all)))
         }
         "intersection" | "&" => {
-            let o = other();
+            let o = other()?;
             let keep: Vec<Value> = items
                 .iter()
                 .filter(|v| set_member(&o, v))
@@ -24060,7 +24355,7 @@ fn dispatch_set(
             Ok(with_host(|h| h.new_set(keep)))
         }
         "difference" | "-" => {
-            let o = other();
+            let o = other()?;
             let keep: Vec<Value> = items
                 .iter()
                 .filter(|v| !set_member(&o, v))
@@ -24070,7 +24365,7 @@ fn dispatch_set(
         }
         "^" => {
             // Symmetric difference: elements in exactly one of the two sets.
-            let o = other();
+            let o = other()?;
             let mut out: Vec<Value> = items
                 .iter()
                 .filter(|v| !set_member(&o, v))
@@ -24080,20 +24375,20 @@ fn dispatch_set(
             Ok(with_host(|h| h.new_set(out)))
         }
         "subset?" | "<=" => {
-            let o = other();
+            let o = other()?;
             Ok(Value::Bool(items.iter().all(|v| set_member(&o, v))))
         }
         "superset?" | ">=" => {
-            let o = other();
+            let o = other()?;
             Ok(Value::Bool(o.iter().all(|w| set_member(&items, w))))
         }
         "proper_subset?" | "<" => {
-            let o = other();
+            let o = other()?;
             let subset = items.iter().all(|v| set_member(&o, v));
             Ok(Value::Bool(subset && items.len() < o.len()))
         }
         "proper_superset?" | ">" => {
-            let o = other();
+            let o = other()?;
             let superset = o.iter().all(|w| set_member(&items, w));
             Ok(Value::Bool(superset && items.len() > o.len()))
         }
@@ -24102,7 +24397,7 @@ fn dispatch_set(
         // neither contains the other.
         //
         // Unlike the algebra methods above, which take an Array operand through
-        // `other()`, `<=>` answers nil for anything that is not a Set. Both
+        // `other()?`, `<=>` answers nil for anything that is not a Set. Both
         // halves used to be wrong in different ways: a Set operand reached
         // `Array#<=>` through the delegate below, whose own guard rejects a Set
         // and returned nil for every pair including equal ones, while an ARRAY
@@ -24122,11 +24417,11 @@ fn dispatch_set(
             })
         }
         "disjoint?" => {
-            let o = other();
+            let o = other()?;
             Ok(Value::Bool(!items.iter().any(|v| set_member(&o, v))))
         }
         "intersect?" => {
-            let o = other();
+            let o = other()?;
             Ok(Value::Bool(items.iter().any(|v| set_member(&o, v))))
         }
         // In-place filters: `select!`/`filter!`/`reject!` answer nil when
@@ -24178,11 +24473,7 @@ fn dispatch_set(
             Ok(recv.clone())
         }
         "subtract" if args.len() == 1 => {
-            for v in dispatch(&args[0], "to_a", &[], None)
-                .ok()
-                .and_then(|a| with_host(|h| h.as_array(&a)))
-                .unwrap_or_default()
-            {
+            for v in other()? {
                 with_host(|h| h.set_remove(recv, &v));
             }
             Ok(recv.clone())
@@ -25264,6 +25555,27 @@ fn dispatch_range(
     let endless = hi == crate::host::RANGE_ENDLESS;
     let beginless = lo == crate::host::RANGE_BEGINLESS;
 
+    // Containment of anything but an Integer compares through `<=>`: `3.5` is
+    // outside `1..3`, and nil or a String is outside every numeric range.
+    if let ("include?" | "cover?" | "member?" | "===", [x]) = (name, args) {
+        if !matches!(x, Value::Int(_)) && (name == "===" || !with_host(|h| h.is_a(x, "Range"))) {
+            let end = |open: bool, n: i64| if open { Value::Undef } else { Value::Int(n) };
+            let (lo, hi) = (end(beginless, lo), end(endless, hi));
+            return dispatch_obj_range(recv, "cover?", args, block, lo, hi, excl);
+        }
+    }
+
+    if name == "cover?"
+        && args
+            .first()
+            .is_some_and(|r| with_host(|h| h.is_a(r, "Range") && h.as_range(r).is_none()))
+    {
+        let end = |open: bool, n: i64, inf: f64| if open { inf } else { n as f64 };
+        let lo = end(beginless, lo, f64::NEG_INFINITY);
+        let hi = end(endless, hi, f64::INFINITY);
+        return dispatch_float_range(recv, name, args, block, lo, hi, excl);
+    }
+
     // An endless range (`1..`) supports the methods that don't need an upper
     // bound; anything that would materialize it raises like Ruby.
     if endless {
@@ -25747,7 +26059,9 @@ fn dispatch_float_range(
             let ends_inside = if excl && !vexcl { hi > ve } else { hi >= ve };
             Ok(Value::Bool(!val_empty && contains(vb) && ends_inside))
         }
-        "include?" | "member?" | "cover?" | "===" => Ok(Value::Bool(contains(as_f(&args[0])))),
+        "include?" | "member?" | "cover?" | "===" => {
+            Ok(Value::Bool(numeric_f(&args[0]).is_some_and(contains)))
+        }
         "step" | "%" => {
             let by = args.first().map(as_f).unwrap_or(1.0);
             let vals = float_range_step(lo, hi, excl, by);
@@ -25803,10 +26117,11 @@ fn dispatch_float_range(
 
 /// An Integer or Float endpoint as `f64`.
 fn numeric_f(v: &Value) -> Option<f64> {
+    use num_traits::ToPrimitive as _;
     match v {
         Value::Int(n) => Some(*n as f64),
         Value::Float(f) => Some(*f),
-        _ => None,
+        _ => with_host(|h| h.as_rational(v)).and_then(|r| r.to_f64()),
     }
 }
 
@@ -26164,6 +26479,8 @@ fn dispatch_str_range(
 fn dispatch_symbol(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
     let s = with_host(|h| h.as_symbol(recv).unwrap_or_default());
     match name {
+        "between?" => comparable_between(recv, args),
+        "clamp" => comparable_clamp(recv, args),
         // Ruby 3.4+: `to_s` answers a chilled String, `name` the Symbol's one
         // frozen String.
         "to_s" | "id2name" => Ok(with_host(|h| {
@@ -31415,6 +31732,9 @@ pub fn numeric_hook(op: fusevm::NumOp, a: &Value, b: &Value) -> Result<Value, St
 
 fn numeric_hook_dispatch(op: fusevm::NumOp, a: &Value, b: &Value) -> Result<Value, String> {
     use fusevm::NumOp::*;
+    if let Some(r) = coerced_binary(a, num_op_method(op), b) {
+        return r;
+    }
     // A Method compares its definition (`method_eq`), not its identity.
     if matches!(op, Eq | Ne) && with_host(|h| h.as_method(a).is_some()) {
         let r = dispatch_method(a, "==", std::slice::from_ref(b), None)?;
@@ -31502,6 +31822,19 @@ fn numeric_hook_dispatch(op: fusevm::NumOp, a: &Value, b: &Value) -> Result<Valu
     if matches!(op, Lt | Gt | Le | Ge) && with_host(|h| h.as_hash(a).is_some()) {
         return dispatch(a, num_op_method(op), std::slice::from_ref(b), None);
     }
+    // An object operand of a String or Array operator converts first.
+    let joins = op == Mul && defines_own(b, "to_str");
+    let kind = with_host(|h| match op {
+        _ if h.object_class(b).is_none() => b'.',
+        Add if h.as_array(a).is_some() => b'a',
+        Sub if h.as_array(a).is_some() => b'a',
+        Mul if h.as_array(a).is_some() && joins => b's',
+        Mul if h.as_array(a).is_some() || h.rstr(a).is_some() => b'i',
+        Add if h.rstr(a).is_some() => b's',
+        _ => b'.',
+    });
+    let converted = convert_arg(kind, b)?;
+    let b = converted.as_ref().unwrap_or(b);
     // A failure here is a raised exception like any method's: give it its
     // class and receiver, so an uncaught one reports as MRI does.
     with_host(|h| h.num_op(op, a, b)).map_err(|e| {
@@ -31535,6 +31868,49 @@ fn num_op_method(op: fusevm::NumOp) -> &'static str {
         Ne => "!=",
         _ => "",
     }
+}
+
+/// A core number's binary operator `name` against an object of the program's own
+/// class, which answers through that object: `coerce` names the pair to compute
+/// with (`rb_num_coerce_bin`, `_relop`, `_cmp`), and `==` asks the object's `==`
+/// (`num_equal`). `None` when this is not such a pair.
+fn coerced_binary(a: &Value, name: &str, b: &Value) -> Option<Result<Value, String>> {
+    if !matches!(b, Value::Obj(_)) || !is_core_number(a) {
+        return None;
+    }
+    match name {
+        "==" | "!=" if with_host(|h| h.object_class(b).is_some()) => {
+            return Some(
+                dispatch(b, "==", std::slice::from_ref(a), None)
+                    .map(|r| Value::Bool(with_host(|h| h.truthy(&r)) == (name == "=="))),
+            );
+        }
+        "+" | "-" | "*" | "/" | "%" | "**" | "<" | "<=" | ">" | ">=" | "<=>" | "div" | "divmod"
+        | "modulo" | "fdiv" | "quo" | "remainder" | "&" | "|" | "^"
+            if defines_own(b, "coerce") => {}
+        _ => return None,
+    }
+    let pair = match dispatch(b, "coerce", std::slice::from_ref(a), None) {
+        Ok(v) => with_host(|h| h.as_array(&v)),
+        Err(e) => return Some(Err(e)),
+    };
+    Some(match pair.as_deref() {
+        Some([x, y]) => dispatch(x, name, std::slice::from_ref(y), None).and_then(|r| {
+            if matches!(name, "<" | "<=" | ">" | ">=") && matches!(r, Value::Undef) {
+                return Err(with_host(|h| h.cmp_failed(a, b)));
+            }
+            Ok(r)
+        }),
+        _ => Err(raise_exc("TypeError", "coerce must return [x, y]")),
+    })
+}
+
+/// Whether `v` is an Integer, Float, Rational or Complex.
+fn is_core_number(v: &Value) -> bool {
+    matches!(v, Value::Int(_) | Value::Float(_))
+        || with_host(|h| {
+            h.as_bigint(v).is_some() || h.as_rational(v).is_some() || h.complex_parts(v).is_some()
+        })
 }
 
 /// Raise a typed exception: register the exception object (so `rescue Class` can
@@ -34968,7 +35344,8 @@ fn add_values(a: &Value, b: &Value) -> Result<Value, String> {
         }
         // Object operands (Rational, BigInt, String, Array, …) add through host
         // dispatch so `sum`/`reduce(:+)` stay exact and type-correct.
-        _ => with_host(|h| h.num_op(fusevm::NumOp::Add, a, b)),
+        _ => coerced_binary(a, "+", b)
+            .unwrap_or_else(|| with_host(|h| h.num_op(fusevm::NumOp::Add, a, b))),
     }
 }
 
@@ -35183,6 +35560,10 @@ fn cmp_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         if let Ok(v) = dispatch(a, "<=>", std::slice::from_ref(b), None) {
             return (!matches!(v, Value::Undef)).then(|| as_i(&v).cmp(&0));
         }
+    }
+    if let Some(r) = coerced_binary(a, "<=>", b) {
+        let v = r.ok()?;
+        return (!matches!(v, Value::Undef)).then(|| as_i(&v).cmp(&0));
     }
     // Two Times order by their epoch seconds.
     if let (Some(x), Some(y)) = with_host(|h| (h.as_time(a), h.as_time(b))) {
@@ -35602,8 +35983,9 @@ fn digits_radix(args: &[Value]) -> Result<num_bigint::BigInt, String> {
     Ok(base)
 }
 
-/// MRI's error for an Integer bit operator (`& | ^ << >>`) whose operand is
-/// not an Integer: a Float or other non-Integer is reported as
+/// MRI's `coerce_failed`: the error for a numeric operator, an Integer bit
+/// operator (`& | ^ << >>`) among them, whose operand is
+/// not of a class it takes, reported as
 /// `X can't be coerced into Integer`.
 fn coerce_bit_operand(recv: &Value, operand: &Value) -> String {
     let (class, named) = with_host(|h| (h.class_of(recv), h.coerce_operand_name(operand)));

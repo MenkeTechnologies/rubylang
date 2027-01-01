@@ -606,6 +606,18 @@ in terms of `hash`/`eql?` rather than `==` — `uniq`, `|`, `&`, `-`,
 `intersect?` and every `Set` predicate — agreeing with it, so `[1, 1.0].uniq`
 keeps both.
 
+- **Operators, `===` and argument conversion — fixed.** A core number with an
+  object that defines `coerce` computes through it (`5 * money`, `[1, m].sum`,
+  `1 < m`); only the object's own side worked. `Range#===`/`cover?`/`include?`
+  read any operand as a number, so `(1..3) === 3.5` and `(0..3) === nil` were
+  true; `Set#===` is membership. Operators sent by name reach the native
+  operation (`[[1], [2]].inject(:+)`, `[1].send(:*, 2)`, `:a.send(:<, :b)`).
+  The methods listed in `arg_conversions` convert their arguments as the C
+  bodies do, through `to_int`/`to_str`/`to_ary`/`to_hash` or with the
+  TypeError; `[1].concat(2)` and `"a".ljust(5, 3)` answered a value. Not
+  modelled: an `Integer#&`/`|`/`^` whose `coerce` pair has no such operator
+  raises NoMethodError rather than TypeError, and `Array#[]` does not take an
+  arithmetic sequence (`a[(0..).step(2)]`).
 - **`Set#<=>` is the subset relation, not an ordering.** `0` for equal sets,
   `-1`/`1` for a proper subset/superset, and `nil` when neither set contains the
   other. Unlike the algebra methods it does NOT accept an Array operand:
@@ -1019,7 +1031,8 @@ Honest limitations of this surface:
   `respond_to_missing?` (an override can call `super` for the default `false`, the
   same as `Object#respond_to_missing?`), then Struct/OpenStruct attributes. The
   core values (`Integer`, `Float`, `Rational`, `Complex`, `String`, `Symbol`,
-  `Array`, `Hash`, `Range`, `Regexp`, `MatchData`, `Set`) answer from MRI's own
+  `Array`, `Hash`, `Range`, `Regexp`, `MatchData`, `Set`, `Time`, `Proc`,
+  `Method`, the `Enumerator` classes) answer from MRI's own
   method table (`src/arity_table.rs`) plus whatever the program adds by
   reopening a class in their ancestry, so `5.respond_to?(:each)` and
   `"s".respond_to?(:no_such)` are `false` as in MRI. Once a library that extends
@@ -1027,7 +1040,7 @@ Honest limitations of this surface:
   `shellwords`, … — `CORE_EXTENDING_LIBS` in `src/builtins.rs`) an unknown
   name is again answered `true`: those methods are in neither table, and
   without a per-library registry that is the only answer that never denies a
-  method the call would reach. Other builtin receivers (`Proc`, `Time`, `IO`,
+  method the call would reach. Other builtin receivers (`IO`, `Thread`,
   …) stay permissive for an unknown name. A *class or module* receiver is the exception and reports accurately:
   its registered class methods, singleton methods and aliases, the `Class`/
   `Module` reflection surface, then `respond_to_missing?` on its singleton class.

@@ -1394,6 +1394,29 @@ impl Ord for KeyObj {
     }
 }
 
+/// The Numeric and Comparable methods `Complex` undefines (`Init_Complex`).
+const COMPLEX_UNDEFINED: &[&str] = &[
+    "%",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "between?",
+    "clamp",
+    "div",
+    "divmod",
+    "floor",
+    "ceil",
+    "modulo",
+    "remainder",
+    "round",
+    "step",
+    "truncate",
+    "i",
+    "positive?",
+    "negative?",
+];
+
 /// A hashable Ruby value used as a Hash key. `Ord` is derived purely to give
 /// the order-independent containers (`Hash`, `Set`) a canonical element order
 /// to sort into; it is not a Ruby-visible ordering.
@@ -5192,6 +5215,9 @@ impl RubyHost {
     /// key both `src/arity_table.rs` argument-shape tables are looked up by, so a
     /// call-time arity check resolves the method exactly as reflection does.
     pub fn builtin_owner(&self, recv: &Value, name: &str) -> Option<&'static str> {
+        if COMPLEX_UNDEFINED.contains(&name) && self.complex_parts(recv).is_some() {
+            return None;
+        }
         self.builtin_chain_cached(recv, false)
             .iter()
             .find_map(|owner| crate::arity_table::lookup(owner, name).map(|(owner, _, _)| owner))
@@ -11419,7 +11445,13 @@ impl RubyHost {
         // Complex arithmetic: `(a+bi) op (c+di)`, promoting a real operand to
         // `(real, 0)`. Component operations recurse through `num_op` so the parts
         // keep their own numeric types.
-        if complex_side {
+        let real = |v: &Value| {
+            matches!(v, Value::Int(_) | Value::Float(_)) || self.as_rational(v).is_some()
+        };
+        let complex_operands = [a, b]
+            .into_iter()
+            .all(|v| real(v) || self.complex_parts(v).is_some());
+        if complex_side && complex_operands {
             let (ar, ai) = self
                 .complex_parts(a)
                 .unwrap_or_else(|| (a.clone(), Value::Int(0)));
@@ -11505,6 +11537,11 @@ impl RubyHost {
                     return Ok(Value::Bool(cmp_ord(op, s.view().cmp(&bs.view()))));
                 }
             }
+            (Some(RObj::Symbol(s)), Lt | Gt | Le | Ge) => {
+                if let Some(RObj::Symbol(t)) = self.obj(b) {
+                    return Ok(Value::Bool(cmp_ord(op, s.as_str().cmp(t.as_str()))));
+                }
+            }
             (Some(RObj::Array(mut xs)), Add) => {
                 let Some(RObj::Array(ys)) = self.obj(b).cloned() else {
                     return Err(self.no_conversion(b, "Array"));
@@ -11530,9 +11567,8 @@ impl RubyHost {
             // `Array * String` is `join`; `Array * Integer` repeats. Anything
             // else converts with `to_int` and so is a TypeError.
             (Some(RObj::Array(xs)), Mul) => {
-                if let Some(sep) = self.as_str(b) {
-                    let parts: Vec<String> = xs.iter().map(|v| self.to_s(v)).collect();
-                    return Ok(self.new_string(parts.join(&sep)));
+                if self.as_str(b).is_some() {
+                    return crate::builtins::dispatch(a, "join", std::slice::from_ref(b), None);
                 }
                 // MRI REFUSES a negative repeat count rather than treating it as
                 // zero: `"x" * -1` is `ArgumentError: negative argument`.
@@ -11645,6 +11681,12 @@ impl RubyHost {
                     None => Value::Undef,
                 });
             }
+            if self.classref_name(a).is_some() {
+                return Err(crate::builtins::raise_exc(
+                    "TypeError",
+                    "compared with non class/module",
+                ));
+            }
         }
         if matches!(op, Add) && self.class_name(a) == "Enumerator::Lazy" {
             return crate::builtins::dispatch(a, "+", std::slice::from_ref(b), None);
@@ -11660,19 +11702,9 @@ impl RubyHost {
         }
         // Set `+` (union) and `-` (difference) arrive as native Add/Sub; the
         // bitwise-named set operators (`|`/`&`/`^`) route through method dispatch.
-        if let Some(xs) = self.as_set(a) {
-            if matches!(op, Add | Sub) {
-                let ys = self
-                    .as_set(b)
-                    .or_else(|| self.as_array(b))
-                    .unwrap_or_default();
-                let in_ys = |v: &Value, this: &Self| ys.iter().any(|w| this.eql_values(v, w));
-                let result: Vec<Value> = match op {
-                    Add => xs.iter().chain(ys.iter()).cloned().collect(),
-                    _ => xs.iter().filter(|v| !in_ys(v, self)).cloned().collect(),
-                };
-                return Ok(self.new_set(result));
-            }
+        if matches!(op, Add | Sub) && self.as_set(a).is_some() {
+            let name = if matches!(op, Add) { "|" } else { "-" };
+            return crate::builtins::dispatch(a, name, std::slice::from_ref(b), None);
         }
         // A NUMERIC receiver reaching here means the operand could not be
         // coerced, which Ruby reports as a TypeError naming both sides — not as
@@ -11702,7 +11734,7 @@ impl RubyHost {
                     .expanded_ancestry(&cls)
                     .iter()
                     .any(|c| c == "Comparable");
-            if comparable {
+            if comparable && cls != "Complex" {
                 return Err(self.cmp_failed(a, b));
             }
         }
