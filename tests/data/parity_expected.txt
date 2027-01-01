@@ -11575,3 +11575,60 @@ tm: [true, true, true, 1, true, true, true, true, true, true, true]
 #<Encoding:BINARY (ASCII-8BIT)>
 #<Encoding:BINARY (ASCII-8BIT)>
 #<Encoding:BINARY (ASCII-8BIT)>
+#==#
+-e:2:in '<main>': out (TypeError)
+-e:2:in '<main>': in (RuntimeError)
+-e:2:in '<main>': [1mout ([1;4mTypeError[m[1m)[m
+-e:2:in '<main>': [1min ([1;4mRuntimeError[m[1m)[m
+Traceback (most recent call last):
+-e:2:in '<main>': in (RuntimeError)
+-e:2:in '<main>': out (TypeError)
+-e:3:in '<main>': y (RuntimeError)
+-e:3:in 'full_message': never raised (RuntimeError)
+"stack level too deep"
+14
+"levels"
+#==#
+["(eval at -e:2)", 2, :f, ["(eval at -e:2):2:in 'Object#f'", "-e:2:in 'Kernel#eval'", "-e:2:in 'Object#f'", "-e:4:in '<main>'"]]
+["b.rb:7:in '<main>'", "-e:5:in 'Binding#eval'", "-e:5:in '<main>'"]
+["(eval at -e:5):1:in '<main>'", "-e:5:in 'BasicObject#instance_eval'", "-e:5:in '<main>'"]
+["c.rb:1:in '<main>'", "-e:5:in 'Module#class_eval'", "-e:5:in '<main>'"]
+["d.rb:3:in '<main>'", "-e:5:in 'BasicObject#instance_eval'", "-e:5:in '<main>'"]
+["e.rb:40:in 'Object#q'", "-e:7:in '<main>'"]
+["e.rb:40:in 'block in <main>'", "-e:8:in '<main>'"]
+["e.rb", 40]
+["e.rb", 40]
+"k.rb"
+"/a"
+nil
+#==#
+["-e:1:in 'Object#kw'", "-e:3:in '<main>'"]
+["-e:2:in 'Ar#initialize'", "-e:4:in '<main>'"]
+["-e:2:in 'Ar.s'", "-e:5:in '<main>'"]
+["-e:2:in 'Ar#m'", "-e:6:in '<main>'"]
+["-e:2:in 'block in <class:Ar>'", "-e:7:in '<main>'"]
+["-e:8:in 'block in <main>'", "-e:8:in '<main>'"]
+["-e:9:in '<main>'"]
+["-e:11:in '<main>'"]
+#==#
+[SignalException, "SIGINT", 2, "SIGINT"]
+[SignalException, "SIGTERM", 15, "SIGTERM"]
+[SignalException, "SIGHUP", 1, "SIGHUP"]
+[SignalException, "SIGTERM", 15, "SIGTERM"]
+[SignalException, "foo", 15, "foo"]
+[ArgumentError, "wrong number of arguments (given 2, expected 1)"]
+[ArgumentError, "unsupported signal 'SIGBOGUS'"]
+[SignalException, "SIGEXIT", 0, "SIGEXIT"]
+[ArgumentError, "wrong number of arguments (given 0, expected 1)"]
+[ArgumentError, "bad signal type NilClass"]
+[Interrupt, "Interrupt", 2, "Interrupt"]
+[Interrupt, "q", 2, "q"]
+[ArgumentError, "wrong number of arguments (given 2, expected 0..1)"]
+[MyI, "MyI", 2, "MyI"]
+[MyS, "SIGQUIT", 3, "SIGQUIT"]
+[SignalException, "SIGINT", 2, "SIGINT"]
+2
+"Interrupt"
+15
+"SIGTERM"
+"wrong number of arguments (given 0, expected 1)"

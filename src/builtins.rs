@@ -776,6 +776,8 @@ fn b_getlocal(vm: &mut VM, _: u8) -> Value {
         "__dir__" => {
             return match crate::host::current_file_path().as_deref() {
                 Some("-e") | Some("-") => new_str(".".to_string()),
+                // A string `eval`'d without a file name is in none.
+                Some(p) if p.starts_with("(eval at ") => Value::Undef,
                 _ => match crate::host::current_file_dir() {
                     Some(d) => {
                         let real = std::fs::canonicalize(&d).unwrap_or(d);
@@ -783,7 +785,7 @@ fn b_getlocal(vm: &mut VM, _: u8) -> Value {
                     }
                     None => Value::Undef,
                 },
-            }
+            };
         }
         // The path of the file currently running (top of the file-path stack) —
         // the script path as given for the top-level script, the required file's
@@ -4463,8 +4465,9 @@ fn dispatch_resolved(
                 return crate::host::eval_block_scoped(&b, recv, target, &block_args);
             }
             // String form: `instance_eval("code")`.
-            let src = arg_str(&args[0]);
-            return crate::host::eval_string_scoped(&src, recv, target);
+            return eval_source(args, "BasicObject#instance_eval", |src| {
+                crate::host::eval_string_scoped(src, recv, target)
+            });
         }
         // `class_eval`/`module_eval` run with `self` = the class: a bare `def`
         // defines an instance method on it.
@@ -4481,8 +4484,14 @@ fn dispatch_resolved(
                 };
                 return crate::host::eval_block_scoped(&b, recv, target, &block_args);
             }
-            let src = arg_str(&args[0]);
-            return crate::host::eval_string_scoped(&src, recv, target);
+            let label = if name == "module_eval" {
+                "Module#module_eval"
+            } else {
+                "Module#class_eval"
+            };
+            return eval_source(args, label, |src| {
+                crate::host::eval_string_scoped(src, recv, target)
+            });
         }
         _ => {}
     }
@@ -7447,6 +7456,12 @@ pub(crate) fn dispatch_object_native(
                 Value::Bool(code == 0)
             })
         }
+        "signo" if with_host(|h| h.is_a(recv, "SignalException")) => {
+            Ok(with_host(|h| h.ivar_of(recv, "signo")))
+        }
+        "signm" if with_host(|h| h.is_a(recv, "SignalException")) => {
+            dispatch(recv, "message", &[], None)
+        }
         // `Exception#backtrace` — the frames recorded as the exception was raised
         // and unwound (or given to `set_backtrace`); nil for one never raised.
         "backtrace" if is_exception_class(cls) => Ok(match with_host(|h| h.exc_backtrace(recv)) {
@@ -7555,52 +7570,21 @@ pub(crate) fn dispatch_object_native(
                     }
                 },
             };
-            let detailed = if defines_own(recv, "detailed_message") {
-                let kw = with_host(|h| {
-                    let mut m = IndexMap::new();
-                    m.insert(RKey::Sym("highlight".into()), Value::Bool(highlight));
-                    let v = h.new_hash(m);
-                    h.mark_kwargs(&v);
-                    v
-                });
-                let d = dispatch(recv, "detailed_message", &[kw], None)?;
-                with_host(|h| h.to_s(&d))
-            } else {
-                exc_detailed_message(recv, cls, highlight)?
-            };
-            let frames = with_host(|h| h.exc_backtrace(recv)).unwrap_or_default();
-            let mut out = String::new();
-            let (head, callers) = match frames.split_first() {
-                Some((first, rest)) => (format!("{first}: "), rest),
-                // No backtrace: `error_pos` names where `full_message` was
-                // called, in the method's own name.
-                None => (
-                    crate::host::live_backtrace()
-                        .first()
-                        .map(|f| format!("{}:{}:in 'full_message': ", f.path, f.line))
-                        .unwrap_or_default(),
-                    &[][..],
-                ),
-            };
-            if bottom && !frames.is_empty() {
-                out.push_str(if highlight {
-                    "\x1b[1mTraceback\x1b[m (most recent call last):\n"
-                } else {
-                    "Traceback (most recent call last):\n"
-                });
-                for (i, f) in callers.iter().enumerate().rev() {
-                    out.push_str(&format!("\t{}: from {f}\n", i + 1));
+            // No backtrace: `error_pos` names where `full_message` was called, in
+            // the method's own name.
+            let pos = crate::host::live_backtrace()
+                .first()
+                .map(|f| format!("{}:{}:in 'full_message': ", f.path, f.line))
+                .unwrap_or_default();
+            let detail = |exc: &Value| -> Result<String, String> {
+                if !defines_own(exc, "detailed_message") {
+                    let class = with_host(|h| h.class_of(exc));
+                    return exc_detailed_message(exc, &class, highlight);
                 }
-            }
-            out.push_str(&head);
-            out.push_str(&detailed);
-            out.push('\n');
-            if !bottom {
-                for f in callers {
-                    out.push_str(&format!("\tfrom {f}\n"));
-                }
-            }
-            Ok(new_str(out))
+                let d = dispatch(exc, "detailed_message", &[highlight_kwarg(highlight)], None)?;
+                Ok(with_host(|h| h.to_s(&d)))
+            };
+            Ok(new_str(exc_report(recv, highlight, bottom, &pos, &detail)?))
         }
         // A runtime-declared attribute accessor (`class_eval { attr_accessor :x }`)
         // reads/writes the `@field` ivar natively, ahead of method_missing. An
@@ -13737,6 +13721,10 @@ pub(crate) fn exception_initialize(exc: &Value, cls: &str, args: &[Value]) -> Re
         _ => (args.to_vec(), None),
     };
     with_host(|h| h.mark_initialized_exception(exc));
+    if with_host(|h| h.exc_matches(cls, "SignalException")) {
+        pos.extend(kw.cloned());
+        return signal_exception_initialize(exc, cls, &pos);
+    }
     let set = |name: &str, v: Value| with_host(|h| h.set_ivar_of(exc, name, v));
     let mut kwargs: Vec<(&str, Option<Value>)> = Vec::new();
     // UncaughtThrowError formats its message with the tag (`"uncaught throw %p"`).
@@ -13846,6 +13834,44 @@ pub(crate) fn exception_initialize(exc: &Value, cls: &str, args: &[Value]) -> Re
             set(name, v);
         }
     }
+    Ok(())
+}
+
+/// signal.c `esignal_init` and `interrupt_init`: a `SignalException` is made from
+/// a signal's name, or its number and a message; an `Interrupt` from a message.
+fn signal_exception_initialize(exc: &Value, cls: &str, args: &[Value]) -> Result<(), String> {
+    let interrupt = with_host(|h| h.exc_matches(cls, "Interrupt"));
+    let (expected, ok) = match args {
+        _ if interrupt => ("0..1", args.len() <= 1),
+        [Value::Int(_), ..] => ("1..2", args.len() <= 2),
+        _ => ("1", args.len() == 1),
+    };
+    if !ok {
+        return Err(raise_exc(
+            "ArgumentError",
+            &format!(
+                "wrong number of arguments (given {}, expected {expected})",
+                args.len()
+            ),
+        ));
+    }
+    let (signo, message) = if interrupt {
+        (libc::SIGINT, args.first())
+    } else {
+        (crate::process::signal_number(&args[0])?, args.get(1))
+    };
+    let message = match message {
+        Some(m) => m.clone(),
+        None if interrupt => Value::Undef,
+        None => new_str(format!(
+            "SIG{}",
+            crate::process::signal_name(signo).unwrap_or("EXIT")
+        )),
+    };
+    with_host(|h| {
+        h.set_ivar_of(exc, "signo", Value::Int(i64::from(signo)));
+        h.set_ivar_of(exc, "message", message);
+    });
     Ok(())
 }
 
@@ -22580,10 +22606,9 @@ fn dispatch_binding(recv: &Value, name: &str, args: &[Value]) -> Result<Value, S
             })
         })),
         "receiver" => Ok(with_host(|h| h.binding_receiver(recv))),
-        "eval" => {
-            let src = args.first().map(arg_str).unwrap_or_default();
-            crate::host::in_binding(recv, || crate::host::eval_in_place(&src))
-        }
+        "eval" => eval_source(args, "Binding#eval", |src| {
+            crate::host::in_binding(recv, || crate::host::eval_in_place(src))
+        }),
         _ => Err(no_method_error(recv, name)),
     }
 }
@@ -26837,6 +26862,20 @@ fn normalize_encoding_name(raw: &str) -> Option<String> {
     })
 }
 
+/// Run the code a string `eval` was given: `args` are `(src, file, line)`, and
+/// `label` is the method's frame (see [`crate::host::in_eval_source`]).
+fn eval_source(
+    args: &[Value],
+    label: &'static str,
+    run: impl FnOnce(&str) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let src = implicit_str(args.first().unwrap_or(&Value::Undef))?;
+    let given = |i: usize| args.get(i).filter(|v| !matches!(v, Value::Undef));
+    let file = given(1).map(implicit_str).transpose()?;
+    let line = given(2).map_or(Ok(1), to_int)?;
+    crate::host::in_eval_source(&src, file, line, label, run)
+}
+
 /// A `Thread::Backtrace::Location` (`caller_locations`, `backtrace_locations`).
 /// Carries path/lineno/label as ivars with attr-readers registered once, so
 /// `.path`/`.lineno`/`.label`/`.absolute_path`/`.base_label` resolve.
@@ -28079,12 +28118,15 @@ fn kernel_convert(name: &str, args: &[Value], block: Option<Value>) -> Result<Va
         // current-binding form is supported; an explicit `Binding` argument is
         // not modeled.)
         "eval" => {
-            let src = arg_str(&args[0]);
             // `eval(str, binding)` runs against that Binding's scope.
-            match binding_arg(args.get(1)) {
-                Some(b) => crate::host::in_binding(b, || crate::host::eval_in_place(&src)),
-                None => crate::host::eval_in_place(&src),
-            }
+            let mut place = args.to_vec();
+            let binding = (place.len() > 1).then(|| place.remove(1));
+            eval_source(&place, "Kernel#eval", |src| {
+                match binding_arg(binding.as_ref()) {
+                    Some(b) => crate::host::in_binding(b, || crate::host::eval_in_place(src)),
+                    None => crate::host::eval_in_place(src),
+                }
+            })
         }
         "binding" => Ok(with_host(|h| h.capture_binding())),
         // `main.using(mod)` at the top level.
@@ -28682,7 +28724,14 @@ fn kernel_convert(name: &str, args: &[Value], block: Option<Value>) -> Result<Va
                     eprintln!("{msg}");
                     msg
                 }
-                None => "exit".to_string(),
+                // With none, the exception being handled is reported.
+                None => {
+                    let handling = with_host(|h| h.get_global("!"));
+                    if !matches!(handling, Value::Undef) {
+                        eprintln!("{}", uncaught_report_of(&handling));
+                    }
+                    "exit".to_string()
+                }
             };
             Err(raise_exc_with(
                 "SystemExit",
@@ -28714,6 +28763,7 @@ pub(crate) fn make_exception(args: &[Value]) -> Result<Value, String> {
         if with_host(|h| h.find_method(cls, "initialize")).is_some()
             || errno_of_class(cls).is_some()
             || cls == "SystemExit"
+            || with_host(|h| h.exc_matches(cls, "SignalException"))
         {
             dispatch_classref(cls, "new", ctor_args, None)
         } else {
@@ -34244,22 +34294,105 @@ pub(crate) fn uncaught_detailed_message(exc: &Value) -> Option<String> {
         let class = with_host(|h| h.class_of(exc).to_string());
         return exc_detailed_message(exc, &class, false).ok();
     }
-    let kw = with_host(|h| {
-        let mut m = IndexMap::new();
-        m.insert(RKey::Sym("highlight".into()), Value::Bool(false));
-        let v = h.new_hash(m);
-        h.mark_kwargs(&v);
-        v
-    });
     // A `detailed_message` (or the `message` under it) that itself raises
     // leaves MRI printing the bare class name (`error.c`, emesg undefined).
-    match dispatch(exc, "detailed_message", &[kw], None) {
+    match dispatch(exc, "detailed_message", &[highlight_kwarg(false)], None) {
         Ok(d) => Some(with_host(|h| h.to_s(&d))),
         Err(_) => with_host(|h| {
             h.take_pending_exc();
             Some(h.class_of(exc).to_string())
         }),
     }
+}
+
+/// The `highlight: on` a `detailed_message` is called with.
+fn highlight_kwarg(on: bool) -> Value {
+    with_host(|h| {
+        let mut m = IndexMap::new();
+        m.insert(RKey::Sym("highlight".into()), Value::Bool(on));
+        let v = h.new_hash(m);
+        h.mark_kwargs(&v);
+        v
+    })
+}
+
+/// What MRI prints for `exc` when nothing rescued it.
+pub(crate) fn uncaught_report_of(exc: &Value) -> String {
+    let pos = crate::host::current_file_path().map_or(String::new(), |p| format!("{p}: "));
+    let detail = |e: &Value| Ok(uncaught_detailed_message(e).unwrap_or_default());
+    let text = exc_report(exc, false, false, &pos, &detail).unwrap_or_default();
+    text.strip_suffix('\n').map_or(text.clone(), str::to_string)
+}
+
+/// `rb_error_write`: `exc` with its backtrace, and each cause after it with its
+/// own — before it, backtrace first, when `reverse`. `pos` stands for the place
+/// an exception without a backtrace was raised at, `detail` renders a message.
+fn exc_report(
+    exc: &Value,
+    highlight: bool,
+    reverse: bool,
+    pos: &str,
+    detail: &dyn Fn(&Value) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut parts = Vec::new();
+    let mut shown = Vec::new();
+    let mut next = Some(exc.clone());
+    while let Some(e) = next.take() {
+        let frames = with_host(|h| h.exc_backtrace(&e)).unwrap_or_default();
+        let head = frames.first().map_or(pos.to_string(), |f| format!("{f}: "));
+        let message = format!("{head}{}\n", detail(&e)?);
+        let callers = frames.get(1..).unwrap_or_default();
+        let deep = with_host(|h| h.is_a(&e, "SystemStackError"));
+        parts.push(if reverse {
+            report_callers(callers, deep, true) + &message
+        } else {
+            message + &report_callers(callers, deep, false)
+        });
+        let cause = with_host(|h| h.ivar_of(&e, "cause"));
+        shown.push(e);
+        next = Some(cause)
+            .filter(|c| !matches!(c, Value::Undef) && !shown.iter().any(|s| identical(s, c)));
+    }
+    if !reverse {
+        return Ok(parts.concat());
+    }
+    parts.reverse();
+    let title = match (with_host(|h| h.exc_backtrace(exc)), highlight) {
+        (None, _) => "",
+        (_, true) => "\x1b[1mTraceback\x1b[m (most recent call last):\n",
+        (_, false) => "Traceback (most recent call last):\n",
+    };
+    Ok(title.to_string() + &parts.concat())
+}
+
+/// `rb_error_write`'s `print_backtrace`: the frames above the one that raised.
+/// A SystemStackError's are cut to the first and last few.
+fn report_callers(callers: &[String], deep: bool, reverse: bool) -> String {
+    const HEAD: usize = 8;
+    const TAIL: usize = 5;
+    let total = callers.len() + 1;
+    let skipped = if deep && total > HEAD + TAIL + 5 {
+        HEAD + 1..total - TAIL + 1
+    } else {
+        0..0
+    };
+    let width = total.to_string().len();
+    let mut out = String::new();
+    for i in 1..total {
+        if i == skipped.start {
+            out.push_str(&format!("\t ... {} levels...\n", skipped.len()));
+        }
+        if skipped.contains(&i) {
+            continue;
+        }
+        if reverse {
+            let i = total - i;
+            out.push_str(&format!("\t{i:width$}: from {}\n", callers[i - 1]));
+        } else {
+            out.push_str(&format!("\tfrom {}\n", callers[i - 1]));
+        }
+    }
+    out
 }
 
 /// `equal?` — whether `a` and `b` are the same object.

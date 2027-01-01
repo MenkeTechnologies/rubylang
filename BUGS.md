@@ -452,11 +452,21 @@ class, equal message, equal backtrace.
   `<class:C>` / `<module:M>` by the short name, and a block inside one is
   `block in <class:C>`. Pinned by
   `tests/uncaught.rs::a_class_body_frame_is_named_class_or_module`.
-- **`eval` reports a syntax error as a `RuntimeError`.** MRI raises
-  `SyntaxError`, which is a `ScriptError` and therefore NOT caught by a bare
-  `rescue`; rubylang's is caught by one. The class tree is right —
-  `builtin_exception_parent` already puts `SyntaxError` under `ScriptError` —
-  but the eval path does not raise it.
+- **`eval` syntax errors.** `eval` raises `SyntaxError`, which a bare `rescue`
+  does not catch. Its text is this parser's (`line 1: unexpected '<eof>'`), not
+  Prism's annotated report (`(eval at FILE:LINE):1: syntax errors found` and the
+  source lines).
+- **Causes, signals and call-site frames in exception reports — fixed.** The
+  uncaught report and `full_message` list each cause with its own backtrace, and
+  a SystemStackError's frames are cut to the first and last few. Raising a
+  `SignalException` or `Interrupt` sets `signo` and, uncaught, ends the process
+  by that signal. An arity error starts at the method or block that refused the
+  arguments. `eval`, `Binding#eval`, `instance_eval` and `class_eval` honour
+  their file and line arguments, default to `(eval at FILE:LINE)`, and are
+  frames of their own. Residue: a line argument below 1 is taken as 1;
+  `__dir__` under a bare relative file name answers the working directory where
+  MRI answers `"."`; the caller and callee lines ErrorHighlight adds to an
+  arity error are not printed.
 - **`at_exit` — fixed.** Handlers run last-registered first as the program
   ends: after a normal end, after `exit`, and after an uncaught exception (its
   report prints after the handlers, as MRI orders it). A handler may register

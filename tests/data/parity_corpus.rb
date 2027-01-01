@@ -9708,3 +9708,58 @@ p("é#{x.dup}x") rescue p $!
 p "ab#{1}".encoding, "#{x}".encoding, "#{"a".b}b".encoding,"b#{"a".b}".encoding, "#{1.to_s}a".encoding, "#{"a".b}#{1}".encoding, "#{1}#{"a".b}".encoding
 y="a".b
 p "#{y}".encoding, [y].join.encoding, [y,y].join("").encoding, "#{y}#{y}".encoding
+#==#
+def r; r; end
+begin; begin; raise "in"; rescue; raise TypeError, "out"; end; rescue => e; puts e.full_message(highlight: false), e.full_message(highlight: true), e.full_message(highlight: false, order: :bottom); end
+x = RuntimeError.new("never raised"); begin; raise "y", cause: x; rescue => e; puts e.full_message(highlight: false); end
+begin; r; rescue SystemStackError => e; m = e.full_message(highlight: false).lines; p e.message, m.size, m[9][/levels/]; end
+#==#
+def f
+  eval("\n[__FILE__, __LINE__, __method__, caller(0)]")
+end
+p f
+p binding.eval("caller(0)", "b.rb", 7), instance_eval("caller(0)"), Object.class_eval("caller(0)", "c.rb"), Object.instance_eval("caller(0)", "d.rb", 3)
+eval("def q; raise 'z'; end; PR = proc { raise 'y' }", nil, "e.rb", 40)
+begin; q; rescue => e; p e.backtrace; end
+begin; PR.call; rescue => e; p e.backtrace; end
+p method(:q).source_location, PR.source_location
+eval("class EvK; def k = __FILE__; end", nil, "k.rb"); p EvK.new.k
+p eval("__dir__", nil, "/a/b.rb"), eval("__dir__")
+#==#
+def kw(a:); end
+class Ar; def initialize(a); end; def self.s(x); end; def m(x) = x; define_method(:dm) { |x| x }; end
+begin; kw; rescue ArgumentError => e; p e.backtrace; end
+begin; Ar.new; rescue ArgumentError => e; p e.backtrace; end
+begin; Ar.s; rescue ArgumentError => e; p e.backtrace; end
+begin; Ar.new(1).m; rescue ArgumentError => e; p e.backtrace; end
+begin; Ar.new(1).dm; rescue ArgumentError => e; p e.backtrace; end
+begin; ->(z) { z }.call; rescue ArgumentError => e; p e.backtrace; end
+begin; zork; rescue NameError => e; p e.backtrace; end
+begin
+  case 5
+  in String then 1
+  end
+rescue NoMatchingPatternError => e; p e.backtrace; end
+#==#
+def t; r = yield; p [r.class, r.message, r.signo, r.signm]; rescue Exception => e; p [e.class, e.message]; end
+t { SignalException.new("INT") }
+t { SignalException.new("SIGTERM") }
+t { SignalException.new(:HUP) }
+t { SignalException.new(15) }
+t { SignalException.new(15, "foo") }
+t { SignalException.new("INT", "x") }
+t { SignalException.new("BOGUS") }
+t { SignalException.new(0) }
+t { SignalException.new }
+t { SignalException.new(nil) }
+t { Interrupt.new }
+t { Interrupt.new("q") }
+t { Interrupt.new("q", 2) }
+class MyI < Interrupt; end
+t { MyI.new }
+class MyS < SignalException; def initialize; super("QUIT"); end; end
+t { MyS.new }
+t { SignalException.exception("INT") }
+begin; raise Interrupt; rescue Interrupt => e; p e.signo, e.message; end
+begin; raise SignalException, "TERM"; rescue SignalException => e; p e.signo, e.message; end
+begin; raise SignalException; rescue ArgumentError => e; p e.message; end

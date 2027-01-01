@@ -2383,6 +2383,65 @@ pub struct SourceFile {
     pub dir: std::path::PathBuf,
 }
 
+/// Record the file now running as the one a program's definitions and blocks
+/// were written in.
+fn stamp_source(
+    methods: &mut [(String, MethodDef)],
+    classes: &mut [(String, ClassDef)],
+    procs: &mut [ProcDef],
+) {
+    let file = Some(Arc::new(SourceFile {
+        path: current_file_path().unwrap_or_else(|| "-e".into()),
+        dir: current_file_dir().unwrap_or_default(),
+    }));
+    let defs = methods.iter_mut().map(|(_, d)| d).chain(
+        classes
+            .iter_mut()
+            .flat_map(|(_, c)| c.methods.values_mut().chain(c.class_methods.values_mut())),
+    );
+    for def in defs {
+        def.file = file.clone();
+    }
+    for p in procs {
+        p.file = file.clone();
+    }
+}
+
+/// Run `run` on `src` as code of the file `file` starting at `line`, the way
+/// `eval(src, binding, file, line)` names it; without a file it is
+/// `(eval at FILE:LINE)`, for the call it is in. `label` is the built-in
+/// evaluating it, a frame of its own in a backtrace.
+pub fn in_eval_source<R>(
+    src: &str,
+    file: Option<String>,
+    line: i64,
+    label: &'static str,
+    run: impl FnOnce(&str) -> R,
+) -> R {
+    // `__dir__` and `require_relative` go by the name given.
+    let dir = match &file {
+        Some(f) => std::path::Path::new(f).parent().map(Into::into),
+        None => current_file_dir(),
+    }
+    .unwrap_or_default();
+    let file = file.unwrap_or_else(|| {
+        let (path, line) = live_backtrace()
+            .into_iter()
+            .next()
+            .map_or(("-e".into(), 0), |f| (f.path, f.line));
+        format!("(eval at {path}:{line})")
+    });
+    // The lines before the first are what makes the parser count from it.
+    let text = "\n".repeat(usize::try_from(line - 1).unwrap_or(0)) + src;
+    mark_native_frame(label);
+    push_file_dir(dir);
+    push_file_path(file);
+    let r = run(&text);
+    pop_file_dir();
+    clear_native_frame();
+    r
+}
+
 /// Make `file` the current file while a body written there runs, as MRI's
 /// iseq carries its own path: a method defined in `lib.rb` and called from
 /// `main.rb` runs IN `lib.rb`. Pushes only when the body comes from a file
@@ -2580,6 +2639,7 @@ pub fn eval_in_place(src: &str) -> Result<Value, String> {
     let (proc_base, begin_base) = with_host(|h| (h.procs.len(), h.begins.len()));
     let mut prog = crate::compiler::compile_at(&stmts, proc_base, begin_base).map_err(syntax)?;
     crate::compiler::assign_regex_sites(&mut prog);
+    stamp_source(&mut prog.methods, &mut prog.classes, &mut prog.procs);
     let main = prog.main;
     // A `def` at the top level of the eval'd source belongs to the active eval
     // target — `C.class_eval("def m; … end")` defines `m` on C, not as a global
@@ -2954,22 +3014,7 @@ impl RubyHost {
         begins: Vec<BeginDef>,
         mut procs: Vec<ProcDef>,
     ) {
-        // Everything this program defines was written in the file now running.
-        let file = Some(Arc::new(SourceFile {
-            path: current_file_path().unwrap_or_else(|| "-e".into()),
-            dir: current_file_dir().unwrap_or_default(),
-        }));
-        let defs = methods.iter_mut().map(|(_, d)| d).chain(
-            classes
-                .iter_mut()
-                .flat_map(|(_, c)| c.methods.values_mut().chain(c.class_methods.values_mut())),
-        );
-        for def in defs {
-            def.file = file.clone();
-        }
-        for p in &mut procs {
-            p.file = file.clone();
-        }
+        stamp_source(&mut methods, &mut classes, &mut procs);
         for (name, def) in methods {
             self.methods.insert(name, def);
         }
@@ -10062,10 +10107,6 @@ impl RubyHost {
             }
         }
     }
-    /// Format the pending (uncaught) exception in MRI's shape:
-    /// `<src>:<line>:in '<ctx>': <msg> (<Class>)` followed by tab-indented
-    /// `from <src>:<line>:in '<ctx>'` lines for the remaining frames. Returns
-    /// `None` when no exception is pending. Consumes the pending exception.
     /// The status a pending `SystemExit` carries, if that is what is pending.
     ///
     /// `exit` raises rather than leaving the process where it stands, so an
@@ -10098,38 +10139,6 @@ impl RubyHost {
         self.at_exit_procs.push(p);
     }
 
-    pub fn format_uncaught(&mut self) -> Option<String> {
-        self.format_uncaught_as(None)
-    }
-    /// [`Self::format_uncaught`] with the `<msg> (<Class>)` part already
-    /// rendered by the exception's own `detailed_message` (see
-    /// `uncaught_report`).
-    pub fn format_uncaught_as(&mut self, detailed: Option<String>) -> Option<String> {
-        let exc = self.pending_exc.take()?;
-        let class = self.class_of(&exc).to_string();
-        let msg = match self.ivar_of(&exc, "message") {
-            Value::Undef => class.clone(),
-            m => self.to_s(&m),
-        };
-        let detailed = detailed.unwrap_or_else(|| format!("{msg} ({class})"));
-        let frames: Vec<String> = match &exc {
-            Value::Obj(id) => self.exc_backtraces.get(id).cloned().unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        let mut out = match frames.split_first() {
-            Some((first, _)) => format!("{first}: {detailed}"),
-            // No captured frame (e.g. an exception raised before any op ran):
-            // fall back to the bare `<msg> (<Class>)` MRI still prints.
-            None => detailed,
-        };
-        for f in frames.iter().skip(1) {
-            out.push('\n');
-            out.push('\t');
-            out.push_str("from ");
-            out.push_str(f);
-        }
-        Some(out)
-    }
     /// Build an exception object of `class` carrying `message`.
     pub fn new_exception(&mut self, class: &str, message: &str) -> Value {
         let msg = self.new_string(message.to_string());
@@ -13311,7 +13320,12 @@ pub fn run_main(chunk: Chunk) -> Result<Value, String> {
     // `Interrupt` being reported first.
     if let Some(sig) = with_host(|h| h.pending_signal_number()).filter(|_| r.is_err()) {
         if with_host(|h| !h.capturing()) {
-            let report = uncaught_report().filter(|_| sig == libc::SIGINT);
+            let interrupt = with_host(|h| {
+                h.pending_exc
+                    .as_ref()
+                    .is_some_and(|e| h.is_a(e, "Interrupt"))
+            });
+            let report = uncaught_report().filter(|_| interrupt);
             run_at_exit_handlers();
             if let Some(text) = report {
                 eprintln!("{text}");
@@ -13330,16 +13344,12 @@ pub fn run_main(chunk: Chunk) -> Result<Value, String> {
     r
 }
 
-/// Format the pending uncaught exception, running a user `detailed_message` /
-/// `message` / `to_s` override first. The exception is taken off the pending
-/// slot while that user code runs, so the call starts with a clean state.
+/// The pending uncaught exception as MRI prints it, which is taken off the
+/// pending slot: a user `detailed_message` / `message` / `to_s` override runs
+/// with a clean state.
 pub fn uncaught_report() -> Option<String> {
     let exc = with_host(|h| h.pending_exc.take())?;
-    let detailed = crate::builtins::uncaught_detailed_message(&exc);
-    with_host(|h| {
-        h.pending_exc = Some(exc);
-        h.format_uncaught_as(detailed)
-    })
+    Some(crate::builtins::uncaught_report_of(&exc))
 }
 
 /// Run the `at_exit` handlers, last registered first, as the program ends —
@@ -13760,10 +13770,7 @@ fn run_method(
     // (host.rs maps "stack level too deep" to it) with a Ruby backtrace, instead
     // of overflowing the native stack and aborting the process.
     if with_host(|h| h.frame_depth()) > 2000 || stack_exhausted() {
-        return Err(format!(
-            "stack level too deep: {}",
-            method_name.as_deref().unwrap_or("(unknown)")
-        ));
+        return Err("stack level too deep".to_string());
     }
     if crate::thread::poll_interrupts()? {
         return Ok(Value::Undef);
@@ -13822,7 +13829,19 @@ fn run_method(
         (Some(n), Some(c)) if n.starts_with("__class_body__") => Some(c.clone()),
         _ => None,
     };
-    check_arity(def, args)?;
+    if let Err(e) = check_arity(def, args) {
+        let scope = Scope {
+            locals: new_env(),
+            block: None,
+            self_obj,
+            method_name,
+            def_class,
+            frame_id: 0,
+        };
+        let label = with_host(|h| h.scope_context(Some(&scope)));
+        record_callee_backtrace(def.file.as_deref(), def.line, label);
+        return Err(e);
+    }
     let block = crate::builtins::coerce_block_arg(block)?;
     let frame_id = next_frame_id();
     let saved_active = with_host(|h| {
@@ -15669,7 +15688,7 @@ impl ProcDepth {
         });
         if depth > PROC_DEPTH_LIMIT || stack_exhausted() {
             PROC_DEPTH.with(|c| c.set(c.get() - 1));
-            return Err("stack level too deep: block".to_string());
+            return Err("stack level too deep".to_string());
         }
         Ok(ProcDepth)
     }
@@ -16001,7 +16020,16 @@ pub fn call_proc_self_ctx(
     // A plain block is lenient: it binds missing params to nil and drops extras.
     let strict = is_lambda || method_ctx.is_some();
     if strict {
-        check_call_arity(&ArityFacts::of_block(&def.arity, def.splat.is_some()), args)?;
+        let facts = ArityFacts::of_block(&def.arity, def.splat.is_some());
+        if let Err(e) = check_call_arity(&facts, args) {
+            let (file, line, label) = with_host(|h| {
+                let p = &h.procs[template];
+                let label = h.block_context(&scope, p.block_depth);
+                (p.file.clone(), p.line, label)
+            });
+            record_callee_backtrace(file.as_deref(), line, label);
+            return Err(e);
+        }
     }
 
     // Auto-splat: a block with more than one parameter slot destructures a single
@@ -16423,14 +16451,47 @@ fn take_native_raise_frame() -> Option<String> {
     NATIVE_RAISE_FRAME.with(|f| f.borrow_mut().take())
 }
 
+/// Whether the innermost call site was recorded at `line` of the code now running.
+fn at_own_call_site(line: u32) -> bool {
+    let files = FILE_PATH_STACK.with(|s| s.borrow().len());
+    let blocks = BLOCK_CTX.with(|s| s.borrow().len());
+    let frames = with_host(|h| h.frames.len());
+    CALL_SITES.with(|s| {
+        s.borrow().last().is_some_and(|site| {
+            (site.line, site.file_depth, site.blocks, site.frames) == (line, files, blocks, frames)
+                && site.native.is_none()
+        })
+    })
+}
+
 /// The backtrace of a raise at `line`: the live stack with the raising op as
 /// its frame 0, so a built-in yielding to the raising block shows as the
 /// frame above it (`Array#each`), as it does for `caller(0)`.
 pub fn raise_backtrace(line: u32) -> Vec<LiveFrame> {
+    // A call op that raises while its own site is still recorded is that frame.
+    if at_own_call_site(line) {
+        return live_backtrace();
+    }
     let depth = enter_call_site(line, None);
     let stack = live_backtrace();
     leave_call_site(depth);
     stack
+}
+
+/// Give the ArgumentError a call's arity check raised its backtrace: the callee,
+/// at its definition, above the frames of the call (`raise_argument_error`).
+fn record_callee_backtrace(file: Option<&SourceFile>, line: u32, label: String) {
+    if !with_host(|h| h.pending_exc_needs_backtrace()) {
+        return;
+    }
+    let path = file.map(|f| f.path.clone()).or_else(current_file_path);
+    let mut stack = vec![LiveFrame {
+        path: path.unwrap_or_else(|| "-e".into()),
+        line,
+        label,
+    }];
+    stack.extend(live_backtrace());
+    with_host(|h| h.record_raise_backtrace(stack));
 }
 
 /// Name the built-in the innermost call site is waiting on (see

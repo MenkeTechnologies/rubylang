@@ -2711,6 +2711,7 @@ impl Compiler {
         clauses: &[InClause],
         els: &Option<Vec<Stmt>>,
     ) -> Result<(), String> {
+        let line = self.cur_line;
         self.tmp += 1;
         let tmp = format!("__casein{}__", self.tmp);
         let subj = Expr::Var(VarKind::Local, tmp.clone());
@@ -2773,10 +2774,10 @@ impl Compiler {
                 match &reason {
                     Some(var) => {
                         self.compile_expr(b, &Expr::Var(VarKind::Local, var.clone()))?;
-                        b.emit(Op::CallBuiltin(ops::NO_MATCH, 2), 0);
+                        b.emit(Op::CallBuiltin(ops::NO_MATCH, 2), line);
                     }
                     None => {
-                        b.emit(Op::CallBuiltin(ops::NO_MATCH, 1), 0);
+                        b.emit(Op::CallBuiltin(ops::NO_MATCH, 1), line);
                     }
                 }
             }

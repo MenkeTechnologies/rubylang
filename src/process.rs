@@ -953,7 +953,7 @@ pub fn signal_number(v: &Value) -> Result<i32, String> {
         None => {
             return Err(raise_exc(
                 "ArgumentError",
-                &format!("bad signal type {}", type_name_for(v)),
+                &format!("bad signal type {}", with_host(|h| h.class_of(v))),
             ))
         }
     };

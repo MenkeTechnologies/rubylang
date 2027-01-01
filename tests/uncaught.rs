@@ -402,3 +402,67 @@ begin; raise "m"; rescue => e; p e.backtrace_locations[0].label; end; end"#;
         "\"-e:1:in '<class:N>'\"\n\"-e:1:in 'block in <class:N>'\"\n\"<module:M>\"\n"
     );
 }
+
+/// An uncaught exception's causes print after it, each with its own backtrace;
+/// one never raised is placed at the script. `abort` with no message reports
+/// the exception being handled. Expected output captured from ruby 4.0.10.
+#[test]
+fn causes_are_reported_after_the_exception() {
+    let report = |src: &str| {
+        let (_, stderr, code) = run_e_full(src);
+        (stderr, code)
+    };
+    assert_eq!(
+        report("def f; raise 'deep'; end\nbegin; f; rescue; raise KeyError, 'top'; end"),
+        (
+            "-e:2:in '<main>': top (KeyError)\n\
+             -e:1:in 'Object#f': deep (RuntimeError)\n\
+             \tfrom -e:2:in '<main>'\n"
+                .to_string(),
+            1
+        )
+    );
+    assert_eq!(
+        report("raise 'b', cause: RuntimeError.new('a')"),
+        (
+            "-e:1:in '<main>': b (RuntimeError)\n-e: a (RuntimeError)\n".to_string(),
+            1
+        )
+    );
+    assert_eq!(
+        report("begin; raise 'a'; rescue; abort; end"),
+        ("-e:1:in '<main>': a (RuntimeError)\n".to_string(), 1)
+    );
+}
+
+/// An uncaught SignalException ends the process by its signal, silently unless
+/// it is an Interrupt; `at_exit` handlers still run. Expected output captured
+/// from ruby 4.0.10.
+#[cfg(unix)]
+#[test]
+fn a_raised_signal_exception_ends_the_process_by_that_signal() {
+    use std::os::unix::process::ExitStatusExt;
+    for (src, signal, stdout, stderr) in [
+        (
+            "raise Interrupt",
+            2,
+            "",
+            "-e:1:in '<main>': Interrupt (Interrupt)\n",
+        ),
+        ("raise SignalException, 'INT'", 2, "", ""),
+        (
+            "at_exit { puts 'z' }; raise SignalException, 'TERM'",
+            15,
+            "z\n",
+            "",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ruby"))
+            .args(["-e", src])
+            .output()
+            .expect("spawn ruby");
+        assert_eq!(out.status.signal(), Some(signal), "{src}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), stdout, "{src}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), stderr, "{src}");
+    }
+}
