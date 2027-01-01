@@ -13087,7 +13087,7 @@ thread_local! {
     /// VMs recycled across nested chunk runs — see `run_chunk_pooled`. Per
     /// thread because a `VM` is not shared, and because each Ruby `Thread` runs
     /// its own chunks.
-    static VM_POOL: std::cell::RefCell<Vec<(ChunkId, VM)>> =
+    static VM_POOL: std::cell::RefCell<Vec<(ChunkId, Box<VM>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -13139,6 +13139,34 @@ fn run_method_chunk(def: &MethodDef, args: &[Value]) -> Result<Value, String> {
     r
 }
 
+/// A VM holding the chunk `id` names: a recycled one, or a new one. Boxed, and
+/// made in a frame of its own, because a VM is several kilobytes that every
+/// nested Ruby call would otherwise keep on the native stack.
+#[inline(never)]
+fn take_pooled_vm(id: ChunkId, fetch: impl FnOnce() -> Chunk) -> Box<VM> {
+    let recycled = VM_POOL.with(|p| {
+        let mut pool = p.borrow_mut();
+        pool.iter()
+            .rposition(|(k, _)| id.same(*k))
+            .map(|i| pool.swap_remove(i).1)
+    });
+    if let Some(mut vm) = recycled {
+        let own = std::mem::take(&mut vm.chunk);
+        vm.reset(own);
+        return vm;
+    }
+    if let Some((_, mut vm)) = VM_POOL.with(|p| p.borrow_mut().pop()) {
+        vm.reset(fetch());
+        return vm;
+    }
+    let mut vm = Box::new(VM::new(fetch()));
+    crate::builtins::install(&mut vm);
+    vm.set_numeric_hook(std::sync::Arc::new(|op, a, b| {
+        crate::builtins::numeric_hook(op, a, b)
+    }));
+    vm
+}
+
 /// Build the VM for `chunk`, seed its leading frame slots with `slot_seed`
 /// (`slot_params` binding, empty for the common case), and run it — via the
 /// linked AOT native driver when the chunk carries one, else the interpreter.
@@ -13165,32 +13193,7 @@ fn run_chunk_pooled(
     //
     // Popping before the run and pushing after keeps this re-entrant — a nested
     // call takes the next VM, or makes one.
-    let mut vm = match VM_POOL.with(|p| {
-        let mut pool = p.borrow_mut();
-        pool.iter()
-            .rposition(|(k, _)| id.same(*k))
-            .map(|i| pool.swap_remove(i).1)
-    }) {
-        Some(mut vm) => {
-            let own = std::mem::take(&mut vm.chunk);
-            vm.reset(own);
-            vm
-        }
-        None => match VM_POOL.with(|p| p.borrow_mut().pop()) {
-            Some((_, mut vm)) => {
-                vm.reset(fetch());
-                vm
-            }
-            None => {
-                let mut vm = VM::new(fetch());
-                crate::builtins::install(&mut vm);
-                vm.set_numeric_hook(std::sync::Arc::new(|op, a, b| {
-                    crate::builtins::numeric_hook(op, a, b)
-                }));
-                vm
-            }
-        },
-    };
+    let mut vm = take_pooled_vm(id, fetch);
     // In a `--build --native` binary each method/block chunk carries a non-zero
     // `native_id` and its AOT-lowered native driver is linked in (see aot.rs). Run
     // that machine code directly on the VM instead of interpreting the ops — the
@@ -13204,7 +13207,7 @@ fn run_chunk_pooled(
     }
     let outcome = if let Some(entry) = native {
         // AOT native: the linked driver runs the chunk and stores its result.
-        let _ = entry(&mut vm as *mut VM);
+        let _ = entry(&mut *vm as *mut VM);
         vm.take_aot_result()
     } else if DEBUG_MODE.with(|d| d.get()) {
         // The DAP line marker pauses the interpreter; the tracing JIT would
