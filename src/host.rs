@@ -1331,6 +1331,26 @@ fn scan_regex_groups(
     scan
 }
 
+/// re.c `rb_reg_expr_str`: a pattern as `inspect` and `to_s` write it, between
+/// slashes — an unescaped `/` is escaped and a control character spelled out.
+pub fn regex_expr_str(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            '/' => out.push_str("\\/"),
+            '\t'..='\r' => out.push(c),
+            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Ruby's `Regexp#options` bitmask for a regexp's flag text: `IGNORECASE` 1,
 /// `EXTENDED` 2, `MULTILINE` 4.
 ///
@@ -1961,7 +1981,6 @@ pub struct RubyHost {
     /// promotes direct class-body `def`s, but a `def` nested in an `if`/`else`
     /// (rack's `Rack::Utils.escape_html`) is defined at runtime — this set lets
     /// class-method dispatch fall back to such an instance method.
-    module_function_modules: std::collections::HashSet<String>,
     /// Class override for a native-backed instance of a *user subclass of a
     /// builtin collection* (`class Params < Hash`): heap id → user class name.
     /// The value stays a native `RObj::Hash`/`Array`/`Str` so builtin ops work
@@ -2479,12 +2498,51 @@ pub enum DefTarget {
     None,
 }
 
+/// What a bare `private`, `protected`, `public` or `module_function` makes of
+/// the methods a class body goes on to define.
+#[derive(Clone, Copy)]
+pub enum DefMode {
+    Visible(Visibility),
+    ModuleFunction,
+}
+
 thread_local! {
     /// A dynamically-scoped stack of the active `def` target(s). Empty during
     /// normal execution; a `class_eval`/`instance_eval` pushes its target for the
     /// duration of the body, and every method call nested underneath pushes a
     /// `None` so defs inside called methods hoist normally.
-    static DEF_TARGET: RefCell<Vec<DefTarget>> = const { RefCell::new(Vec::new()) };
+    static DEF_TARGET: RefCell<Vec<(DefTarget, DefMode)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Switch the mode of the class body now running.
+pub fn set_def_mode(mode: DefMode) {
+    DEF_TARGET.with(|t| {
+        if let Some((DefTarget::Instance(_), m)) = t.borrow_mut().last_mut() {
+            *m = mode;
+        }
+    });
+}
+
+/// Apply the mode of the class body now running to the method `name` it has
+/// just defined on `class`.
+pub fn apply_def_mode(class: &str, name: &str) {
+    let mode = DEF_TARGET.with(|t| match t.borrow().last() {
+        Some((DefTarget::Instance(c), m)) if c == class => Some(*m),
+        _ => None,
+    });
+    let Some(mode) = mode else { return };
+    with_host(|h| {
+        let vis = match mode {
+            DefMode::Visible(vis) => vis,
+            DefMode::ModuleFunction => {
+                if let Some((def, _)) = h.find_method_owner(class, name) {
+                    h.add_class_method(class, name, def);
+                }
+                Visibility::Private
+            }
+        };
+        h.set_method_visibility(class, name, vis);
+    });
 }
 
 /// Register a runtime `def` (identified by its real name and the synthetic name
@@ -2492,7 +2550,7 @@ thread_local! {
 /// target it registered on.
 pub fn apply_def_target(real: &str, synth: &str) -> Option<DefTarget> {
     let target = DEF_TARGET
-        .with(|t| t.borrow().last().cloned())
+        .with(|t| t.borrow().last().map(|(t, _)| t.clone()))
         .filter(|t| !matches!(t, DefTarget::None))?;
     let def = with_host(|h| h.method_def(synth))?;
     with_host(|h| match &target {
@@ -2501,6 +2559,9 @@ pub fn apply_def_target(real: &str, synth: &str) -> Option<DefTarget> {
         DefTarget::Singleton(id) => h.add_singleton_method(*id, real, def),
         DefTarget::None => {}
     });
+    if let DefTarget::Instance(c) = &target {
+        apply_def_mode(c, real);
+    }
     Some(target)
 }
 
@@ -2513,7 +2574,10 @@ pub fn eval_block_scoped(
     target: DefTarget,
     args: &[Value],
 ) -> Result<Value, String> {
-    DEF_TARGET.with(|t| t.borrow_mut().push(target));
+    DEF_TARGET.with(|t| {
+        t.borrow_mut()
+            .push((target, DefMode::Visible(Visibility::Public)))
+    });
     let r = call_proc_self(block, args, Some(self_val));
     DEF_TARGET.with(|t| t.borrow_mut().pop());
     r
@@ -2523,7 +2587,10 @@ pub fn eval_block_scoped(
 /// active `def` target (string `class_eval`/`instance_eval`). Methods, classes,
 /// and constants it defines persist on the host.
 pub fn eval_string_scoped(src: &str, self_val: &Value, target: DefTarget) -> Result<Value, String> {
-    DEF_TARGET.with(|t| t.borrow_mut().push(target));
+    DEF_TARGET.with(|t| {
+        t.borrow_mut()
+            .push((target, DefMode::Visible(Visibility::Public)))
+    });
     with_host(|h| {
         h.frames.push(Frame {
             scope: Scope {
@@ -2646,7 +2713,7 @@ pub fn eval_in_place(src: &str) -> Result<Value, String> {
     // top-level (Object) method. Without this, activesupport's `class_eval
     // ("def warn …")` registered `warn` globally and shadowed `Kernel#warn`,
     // which then routed every bare `warn` into a deprecation path.
-    let target = DEF_TARGET.with(|t| t.borrow().last().cloned());
+    let target = DEF_TARGET.with(|t| t.borrow().last().map(|(t, _)| t.clone()));
     with_host(|h| {
         for (name, def) in prog.methods {
             // Synthetic bodies (`__def123__` stashes for a runtime `def obj.m` /
@@ -2883,7 +2950,6 @@ impl RubyHost {
             symbol_names: HashMap::new(),
             method_aliases: IndexMap::new(),
             alias_originals: IndexMap::new(),
-            module_function_modules: std::collections::HashSet::new(),
             class_overrides: IndexMap::new(),
         };
         // Seed the standard streams as `STDOUT`/`STDERR`/`STDIN` constants and
@@ -7931,15 +7997,6 @@ impl RubyHost {
     pub fn class_ref(&mut self, name: &str) -> Value {
         self.alloc(RObj::ClassRef(name.to_string()))
     }
-    /// Flag `class` as having run a bare `module_function` (its instance methods
-    /// double as module methods).
-    pub fn mark_module_function(&mut self, class: &str) {
-        self.module_function_modules.insert(class.to_string());
-    }
-    /// Whether `class` (or an ancestor) ran a bare `module_function`.
-    pub fn is_module_function_module(&self, class: &str) -> bool {
-        self.module_function_modules.contains(class)
-    }
     /// Whether the constant `name` names a module rather than a class — either a
     /// built-in one (`Comparable`, `Enumerable`, …) or one the program opened
     /// with `module`. Drives `Module#class`, `is_a?`/`instance_of?`, and the
@@ -8342,6 +8399,7 @@ impl RubyHost {
             "StringIO" => own(&["Enumerable"]),
             "IO" => own(&["File::Constants", "Enumerable"]),
             "File" | "BasicSocket" => own(&["IO", "File::Constants", "Enumerable"]),
+            "IPSocket" => own(&["BasicSocket", "IO", "File::Constants", "Enumerable"]),
             "TCPSocket" => own(&[
                 "IPSocket",
                 "BasicSocket",
@@ -8619,6 +8677,8 @@ impl RubyHost {
                 | "IO"
                 | "TCPServer"
                 | "TCPSocket"
+                | "BasicSocket"
+                | "IPSocket"
                 | "SecureRandom"
                 | "Base64"
                 | "Marshal"
@@ -10442,7 +10502,7 @@ impl RubyHost {
                 Some(RObj::Regexp { source, flags, .. }) => {
                     let on: String = "mix".chars().filter(|c| flags.contains(*c)).collect();
                     let off: String = "mix".chars().filter(|c| !flags.contains(*c)).collect();
-                    format!("(?{on}-{off}:{source})")
+                    format!("(?{on}-{off}:{})", regex_expr_str(&source))
                 }
                 // MatchData#to_s is the whole matched substring (group 0).
                 Some(RObj::MatchData { groups, .. }) => {
@@ -10651,7 +10711,7 @@ impl RubyHost {
                 Some(RObj::Regexp { source, flags, .. }) => {
                     // `n` (NOENCODING) follows the letter options; `u` is not shown.
                     let f: String = "mixn".chars().filter(|c| flags.contains(*c)).collect();
-                    format!("/{source}/{f}")
+                    format!("/{}/{f}", regex_expr_str(&source))
                 }
                 // `Time#inspect` shows a fractional second (unlike `#to_s`).
                 Some(RObj::Time(t)) => t.inspect(),
@@ -10881,7 +10941,7 @@ impl RubyHost {
                     .filter(|(b, _)| bits & b != 0)
                     .map(|(_, c)| *c)
                     .collect();
-                format!("/{source}/{flags}")
+                format!("/{}/{flags}", regex_expr_str(source))
             }
             // Same open-side rendering the Range itself gets: an endless or
             // beginless side prints as nothing, never as the i64 sentinel.
@@ -13878,12 +13938,15 @@ fn run_method(
     let def_target_pushed = DEF_TARGET.with(|t| {
         let mut b = t.borrow_mut();
         if let Some(cls) = &class_body_target {
-            b.push(DefTarget::Instance(cls.clone()));
+            b.push((
+                DefTarget::Instance(cls.clone()),
+                DefMode::Visible(Visibility::Public),
+            ));
             true
         } else if b.is_empty() {
             false
         } else {
-            b.push(DefTarget::None);
+            b.push((DefTarget::None, DefMode::Visible(Visibility::Public)));
             true
         }
     });
@@ -14600,11 +14663,15 @@ pub fn run_begin(begin_id: usize) -> Result<Value, String> {
     if let Some(eid) = bd.ensure {
         // `ensure` always runs; an exception it raises supersedes the result.
         // While an exception is propagating through it, `$!` is that exception.
-        let in_flight = if result.is_err() && with_host(|h| h.signal.is_none()) {
-            with_host(|h| h.pending_exc.clone())
-        } else {
-            None
-        };
+        // What is leaving the `begin` — a signal or an exception — is set aside:
+        // the calls the clause makes have signals and exceptions of their own.
+        let (signal, in_flight) = with_host(|h| {
+            let signal = h.signal.take();
+            let exc = h
+                .pending_exc
+                .take_if(|_| result.is_err() && signal.is_none());
+            (signal, exc)
+        });
         let prev_bang = with_host(|h| h.get_global("!"));
         if let Some(exc) = &in_flight {
             with_host(|h| h.set_global("!", exc.clone()));
@@ -14613,7 +14680,16 @@ pub fn run_begin(begin_id: usize) -> Result<Value, String> {
         if in_flight.is_some() {
             with_host(|h| h.set_global("!", prev_bang));
         }
-        ran?;
+        // Leaving the clause itself (`return`, `break`, `raise`) replaces it.
+        if ran.is_err() || with_host(|h| h.signal.is_some()) {
+            return ran;
+        }
+        with_host(|h| {
+            h.signal = signal;
+            if in_flight.is_some() {
+                h.pending_exc = in_flight;
+            }
+        });
     }
     result
 }

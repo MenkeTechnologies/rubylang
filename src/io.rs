@@ -1538,6 +1538,28 @@ pub fn dispatch_io(
             unsafe { libc::fcntl(fileno(recv)?, libc::F_GETFD) } & libc::FD_CLOEXEC != 0,
         )),
         "autoclose?" => Ok(Value::Bool(true)),
+        // `wait(events, timeout)`: the ready events, as a mask.
+        "wait" if matches!(args, [Value::Int(_), _]) => {
+            let wanted = to_int(&args[0])?;
+            let limit = match &args[1] {
+                Value::Undef => None,
+                t => Some(crate::thread::duration_arg(t)?),
+            };
+            let fd = fileno(recv)?;
+            let buffered = wanted & 1 != 0 && with_rbuf(recv, |b| !b.avail().is_empty());
+            let flags = [(1, libc::POLLIN), (2, libc::POLLPRI), (4, libc::POLLOUT)];
+            let asked = flags.iter().filter(|(bit, _)| wanted & bit != 0);
+            let events = asked.clone().fold(0, |all, (_, e)| all | e);
+            if !buffered && !crate::thread::wait_fd(fd, events, limit)? {
+                return Ok(Value::Undef);
+            }
+            Ok(Value::Int(
+                asked
+                    .filter(|(bit, e)| (*bit == 1 && buffered) || crate::thread::fd_ready(fd, *e))
+                    .map(|(bit, _)| bit)
+                    .sum(),
+            ))
+        }
         "wait_readable" | "wait_writable" | "wait" => {
             if name != "wait_writable" && with_rbuf(recv, |b| !b.avail().is_empty()) {
                 return Ok(recv.clone());

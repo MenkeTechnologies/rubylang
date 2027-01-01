@@ -187,7 +187,8 @@ Implemented and checked against the reference `ruby`:
   (`TCPServer`/`TCPSocket`), `sqlite3`, and `fiddle`, plus libraries loaded
   from the binary with no external files: Ruby's own pure-Ruby sources
   (`stdlib/ruby`: `csv`, `optparse`, `logger`, `fileutils`, `open3`, `tempfile`,
-  `prime`, `matrix`, `pstore`, …) and common-surface versions of `uri`, `yaml`
+  `prime`, `matrix`, `pstore`, `uri`, `net/http`, `open-uri`, …) and
+  common-surface versions of `yaml`
   and `pathname` (`stdlib`).
 - **Database persistence** — `require "sqlite3"` gives a real, on-disk
   `SQLite3::Database` backed by a bundled SQLite (compiled in-tree, no external

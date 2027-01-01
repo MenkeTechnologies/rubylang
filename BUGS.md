@@ -467,6 +467,24 @@ class, equal message, equal backtrace.
   `__dir__` under a bare relative file name answers the working directory where
   MRI answers `"."`; the caller and callee lines ErrorHighlight adds to an
   arity error are not printed.
+- **Leaving a `begin` through its `ensure` — fixed.** A call made in the clause
+  lost the value being returned (`begin; return 7; ensure; close; end` answered
+  nil or went on past the `begin`), since the clause ran with the pending
+  `return`, `next` or exception still live. It is now set aside meanwhile.
+- **Locals of a statement that did not run — fixed.** One assigned in a skipped
+  or interrupted `begin` body read as an undefined name, and a block assigning a
+  local whose own assignment was skipped (`r = 2 if false; xs.each { r = 5 }`)
+  wrote to a local of its own.
+- **Escapes in an interpolated Regexp — fixed.** They were decoded as a
+  String's, so `/\b#{x}\b/` matched backspaces. `Regexp#source` also drops the
+  backslash of an escaped delimiter, and `inspect`/`to_s` escape `/`.
+- **Visibility inside a block class body — fixed.** A bare `private`,
+  `protected` or `module_function` in `Class.new { }`, `class_eval { }`,
+  `Struct.new { }` or an `if` of a class body had no effect. Residue: in a
+  String `class_eval` it still has none, and one inside an `if` does not reach
+  the `def`s after the `if`.
+- **Constants of `class << self` — fixed.** They belong to the singleton class,
+  not to the class around it.
 - **`at_exit` — fixed.** Handlers run last-registered first as the program
   ends: after a normal end, after `exit`, and after an uncaught exception (its
   report prints after the handlers, as MRI orders it). A handler may register
@@ -2615,11 +2633,13 @@ end-to-end (`tests/socket.rs`, incl. a raw `std::net` client and `curl`).
 - `require 'socket'` is a no-op returning true (the classes are always present).
 
 **Known gaps / divergences:**
-- **TCP only.** No `UDPSocket`, no `UNIXSocket`/`UNIXServer`, no `Socket`
-  (the low-level BSD-socket class), no `Addrinfo`. `#local_address`/
+- **TCP only.** No `UDPSocket`, no `UNIXSocket`/`UNIXServer`, no `Addrinfo`.
+  `Socket` has its constants, `tcp` and `gethostname`, not the low-level
+  BSD-socket calls. `#local_address`/
   `#remote_address` return the `#addr` array, not a real `Addrinfo` object.
 - **No TLS/SSL.** No `OpenSSL::SSL::SSLSocket` — plaintext HTTP only, not HTTPS.
-- **No socket options.** No `setsockopt`/`getsockopt`; `#send` ignores its
+- **Socket options.** `setsockopt(level, name, value)` works by number or name;
+  there is no `getsockopt`. `#send` ignores its
   flags argument.
 - `TCPServer`/`TCPSocket` are not user-subclassable.
 
@@ -2771,16 +2791,19 @@ Not modeled / boundaries:
   of them (`rubygems/version`) before user code runs, so a synthetic entry there
   would show a script a feature it never required. `stdlib/ruby` holds the
   reference's own sources (`csv`, `optparse`, `logger`, `fileutils`, `tempfile`,
-  `forwardable`, `singleton`, `matrix`, `prime`, `time`, …), their comments removed, so
+  `forwardable`, `singleton`, `matrix`, `prime`, `time`, `uri`, `net/http`, `open-uri`, `resolv`, …), copied by
+  `tools/bundle_stdlib.rb` without their comments, so
   those have the full API. The one other change is that `logger` opens the null
   device where the original opens its own source file to learn a path's flags.
-  The hand-written ones cover the common surface, not the full API: `URI` parse/join/`encode_www_form` (HTTP/HTTPS/FTP + Generic, no
-  scheme registry); `YAML` block-style emit/parse for Hash/Array/String/Symbol/
+  The hand-written ones cover the common surface, not the full API: `YAML` block-style emit/parse for Hash/Array/String/Symbol/
   Integer/Float/bool/nil plus inline flow collections on load, `dump` output
   round-trips through `load` (no anchors/tags/multi-doc/block scalars/custom
   objects). `module_function` (both the bare-directive and
   `module_function :m` forms) and `to_yaml` on builtin receivers both work.
-  Not yet: `net/http` and `open-uri`, whose `require` is a `LoadError`.
+  A bundled library's frames and `__FILE__` name it under `<stdlib>/`.
+  `net/http` and `open-uri` speak plain HTTP; `https` needs
+  `OpenSSL::SSL::SSLSocket`, which does not exist. `resolv` loads and parses
+  addresses, but its DNS queries need `UDPSocket`.
 - **`__dir__`** returns the directory of the file currently running (from the
   same file-dir stack), a String. MRI computes `File.dirname(File.realpath(
   __FILE__))`, so under `-e`/stdin — where `__FILE__` is the literal `"-e"` /

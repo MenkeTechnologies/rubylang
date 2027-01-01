@@ -540,8 +540,12 @@ fn b_no_match(vm: &mut VM, argc: u8) -> Value {
         None
     };
     let subj = vm.pop();
-    let insp = |v: &Value| with_host(|h| h.inspect(v));
-    let mut msg = insp(&subj);
+    let insp = |v: &Value| inspect_of(v).unwrap_or_else(|_| with_host(|h| h.inspect(v)));
+    // Without a reason the subject itself is the message, as in `raise Klass, obj`.
+    let mut msg = match &subj {
+        Value::Undef => "NoMatchingPatternError".to_string(),
+        v => with_host(|h| h.to_s(v)),
+    };
     let mut class = "NoMatchingPatternError";
     let mut fields = Vec::new();
     if let Some(r) = reason.filter(|r| !r.is_empty()) {
@@ -574,7 +578,7 @@ fn b_no_match(vm: &mut VM, argc: u8) -> Value {
             _ => String::new(),
         };
         if !why.is_empty() {
-            msg = format!("{msg}: {why}");
+            msg = format!("{}: {why}", insp(&subj));
         }
     }
     let e = raise_exc_with(class, &msg, &fields);
@@ -893,24 +897,13 @@ fn bareword_call(vm: &mut VM, name: String) -> Value {
             };
         }
     }
-    // A bare `module_function` in a module body flags the module so its instance
-    // methods (including ones defined at runtime inside an `if`/`else`) double as
-    // module methods — see `is_module_function_module` and the classref fallback.
-    if name == "module_function" {
-        if let Some(cls) = with_host(|h| h.classref_name(&h.current_self())) {
-            with_host(|h| h.mark_module_function(&cls));
+    // A bare `private`, `protected`, `public` or `module_function` in a class
+    // body: the mode of what the body defines from here on. MRI answers nil.
+    if let Some(mode) = def_mode_directive(&name) {
+        if with_host(|h| h.classref_name(&h.current_self())).is_some() {
+            crate::host::set_def_mode(mode);
+            return Value::Undef;
         }
-        return Value::Undef;
-    }
-    // A bare `private` / `protected` / `public` in a class body. The compiler
-    // already switches the mode for the STATEMENT form (see the `Expr::Var`
-    // arm in `compile_class_body`); this is the same directive reached as an
-    // expression — `$r = private` — where only its value matters. MRI answers
-    // nil, and it must not read as an undefined name.
-    if visibility_directive(&name).is_some()
-        && with_host(|h| h.classref_name(&h.current_self())).is_some()
-    {
-        return Value::Undef;
     }
     if with_host(|h| h.responds_to(&name)) {
         return match dispatch_call(&name, &[], None) {
@@ -1977,6 +1970,7 @@ fn dispatch_call(name: &str, args: &[Value], block: Option<Value>) -> Result<Val
                 )
             })?;
             with_host(|h| h.add_define_method(&cls, &mname, proc));
+            crate::host::apply_def_mode(&cls, &mname);
             // `define_method` on a singleton class `#<Class:X>` redefines X's class
             // method: drop `def self.m` so this wins (ActiveSupport's
             // `redefine_singleton_method` → `singleton_class.define_method`).
@@ -2079,24 +2073,11 @@ fn dispatch_call(name: &str, args: &[Value], block: Option<Value>) -> Result<Val
                 .iter()
                 .flat_map(|a| with_host(|h| h.as_array(a)).unwrap_or_else(|| vec![a.clone()]))
                 .collect();
-            // A bare `module_function` (no args) in a module body flags the module
-            // so instance methods defined afterward — including ones defined at
-            // runtime inside an `if`/`else` the compile-time promotion can't see —
-            // are also reachable as module methods.
-            if name == "module_function" && args.is_empty() {
-                if let Some(cls) = with_host(|h| h.classref_name(&h.current_self())) {
-                    with_host(|h| h.mark_module_function(&cls));
-                }
+            if let Some(mode) = def_mode_directive(name).filter(|_| args.is_empty()) {
+                crate::host::set_def_mode(mode);
             }
             if name == "module_function" {
-                for a in &given {
-                    let m = name_of(a);
-                    with_host(|h| {
-                        if let Some((def, _)) = h.find_method_owner(&cls, &m) {
-                            h.add_class_method(&cls, &m, def);
-                        }
-                    });
-                }
+                module_functions(&cls, &given);
             }
             if let Some(vis) = visibility_directive(name) {
                 for a in &given {
@@ -3576,11 +3557,15 @@ fn dispatch_resolved(
         | "protected"
         | "module_function"
         | "private_constant"
+        | "ruby2_keywords"
         | "public_constant"
         | "private_class_method"
         | "public_class_method"
         | "private_constant?" => {
             if let Some(cls) = with_host(|h| h.classref_name(recv)) {
+                if name == "module_function" {
+                    module_functions(&cls, args);
+                }
                 if let Some(vis) = visibility_directive(name) {
                     for a in args {
                         let m = name_of(a);
@@ -6753,15 +6738,6 @@ pub(crate) fn dispatch_classref(
                 if let Some(r) = enumerable_method(&class_ref, name, args, block.clone())? {
                     return Ok(r);
                 }
-            }
-            // A bare `module_function` module (`Rack::Utils`) exposes its instance
-            // methods as module methods too. When no class method matched above but
-            // the module ran `module_function` and defines the instance method
-            // (including one defined at runtime inside an `if`/`else`), dispatch it
-            // as an instance method with the class object as `self`.
-            if with_host(|h| h.is_module_function_module(cls) && h.is_method_defined(cls, name)) {
-                let recv = with_host(|h| h.class_ref(cls));
-                return call_instance_method(recv, cls, name, args, block);
             }
             // `Mod::Const` for an unresolved constant calls `Mod.const_missing`
             // (Rails autoloading depends on this). The `::` form reaches here as a
@@ -11399,7 +11375,10 @@ fn dispatch_string_body(
                 }
                 _ => new != s,
             };
-            with_host(|h| h.set_str(recv, new));
+            with_host(|h| {
+                let enc = h.string_encoding(&result);
+                h.set_str_as(recv, new, enc);
+            });
             Ok(if changed { recv.clone() } else { Value::Undef })
         }
         // The `:ascii` option restricts case conversion to the ASCII letters,
@@ -11767,6 +11746,10 @@ fn dispatch_string_body(
         // here is already valid UTF-8 (it is a Rust `String`), so there is
         // nothing to replace and the faithful answer is the text unchanged.
         "scrub" => Ok(new_str(s)),
+        "scrub!" => {
+            frozen_guard(recv, name, STRING_MUTATORS)?;
+            Ok(recv.clone())
+        }
         "getbyte" => {
             let view = string_byte_view(recv, &s);
             let bytes = &view[..];
@@ -12148,7 +12131,7 @@ fn dispatch_string_body(
         "sub" | "gsub" => {
             let all = name == "gsub";
             if let Some(re) = str_regex(&args[0]) {
-                return regex_replace(&re, &s, &args[1..], &block, all, &args[0]);
+                return regex_replace(&re, recv, &s, &args[1..], &block, all, &args[0]);
             }
             let from = arg_str(&args[0]);
             // A String pattern is a literal one, so it is escaped into a Regexp
@@ -12160,7 +12143,7 @@ fn dispatch_string_body(
             // backslash. A plain `str.replace` inserted the replacement verbatim.
             let re = fancy_regex::Regex::new(&regex_escape(&from))
                 .map_err(|e| raise_exc("RegexpError", &e.to_string()))?;
-            regex_replace(&re, &s, &args[1..], &block, all, &args[0])
+            regex_replace(&re, recv, &s, &args[1..], &block, all, &args[0])
         }
         // The receiver takes the other String's bytes AND its encoding.
         "replace" => {
@@ -13577,6 +13560,7 @@ fn scan_each(re: &fancy_regex::Regex, s: &str, bl: &Value, re_val: &Value) -> Re
 /// refs) or a block that receives each match.
 fn regex_replace(
     re: &fancy_regex::Regex,
+    recv: &Value,
     s: &str,
     rest: &[Value],
     block: &Option<Value>,
@@ -13596,6 +13580,22 @@ fn regex_replace(
         (None, None, Some(v)) => Some(implicit_str(v)?),
         _ => None,
     };
+    let mut given = None;
+    let enc = with_host(|h| h.string_encoding(recv));
+    // What a block or Hash is given carries the encoding of a String pattern,
+    // or else the receiver's.
+    let match_enc = if with_host(|h| h.as_str(re_val)).is_some() {
+        with_host(|h| h.string_encoding(re_val))
+    } else {
+        enc
+    };
+    let matched = |text: &str| {
+        let m = new_str(text.to_string());
+        if let Some(enc) = match_enc {
+            with_host(|h| h.set_string_encoding(&m, enc));
+        }
+        m
+    };
     // Bytes, not text: a block or Hash may answer a String whose bytes are
     // not valid UTF-8, which joins the result as those bytes.
     let mut out: Vec<u8> = Vec::new();
@@ -13612,14 +13612,13 @@ fn regex_replace(
         // once the call returns, whatever the replacement form.
         set_match_globals(Some((&caps, s)), re, re_val);
         if let Some(bl) = block {
-            let r = call_proc(bl, &[new_str(m.as_str().to_string())])?;
-            out.extend(replacement_bytes(&r));
+            let r = call_proc(bl, &[matched(m.as_str())])?;
+            out.extend(replacement_bytes(&r, &mut given));
         } else if let Some(map) = hash {
             // `gsub(re, hash)`: each match is replaced by `hash[match]` through
             // `rb_hash_aref`, so a default or default proc answers a missing key.
-            let matched = new_str(m.as_str().to_string());
-            let v = dispatch(map, "[]", &[matched], None)?;
-            out.extend(replacement_bytes(&v));
+            let v = dispatch(map, "[]", &[matched(m.as_str())], None)?;
+            out.extend(replacement_bytes(&v, &mut given));
         } else if let Some(repl) = &repl {
             out.extend(expand_backrefs(repl, &caps, re, s)?.into_bytes());
         }
@@ -13630,17 +13629,30 @@ fn regex_replace(
         set_match_globals(None, re, re_val);
     }
     out.extend(&s.as_bytes()[last..]);
-    Ok(with_host(|h| h.new_utf8_from_bytes(out)))
+    Ok(with_host(|h| match given {
+        // Byte replacements in an ASCII text decide the result's encoding.
+        Some(given) if enc.is_none() && s.is_ascii() => {
+            let text = h.new_string(String::from_utf8_lossy(&out).into_owned());
+            h.set_string_encoding(&text, given);
+            text
+        }
+        _ => h.new_utf8_from_bytes(out),
+    }))
 }
 
 /// What a `sub`/`gsub` block or Hash answer contributes: a broken UTF-8
-/// String its bytes, anything else its `to_s` text.
-fn replacement_bytes(v: &Value) -> Vec<u8> {
+/// String its bytes, anything else its `to_s` text. `enc` takes the encoding of
+/// a non-ASCII one that is not UTF-8.
+fn replacement_bytes(v: &Value, enc: &mut Option<&'static str>) -> Vec<u8> {
     with_host(|h| {
         if h.is_broken_utf8(v) {
             h.string_bytes(v)
         } else {
-            h.to_s(v).into_bytes()
+            let text = h.to_s(v);
+            if !text.is_ascii() {
+                *enc = h.string_encoding(v).or(*enc);
+            }
+            text.into_bytes()
         }
     })
 }
@@ -20347,7 +20359,7 @@ fn id2ref(args: &[Value]) -> Result<Value, String> {
 /// Constants whose values only native code can make: the `File::Constants`
 /// members that are the platform's own (`open(2)` flags, `flock(2)`
 /// operations) — IO includes the module, so `File::X` and `IO::X` name them too
-/// — and `Complex::I`.
+/// — the socket constants, and `Complex::I`.
 pub(crate) fn install_native_constants() {
     let consts: [(&str, i64); 18] = [
         ("RDONLY", libc::O_RDONLY as i64),
@@ -20373,6 +20385,14 @@ pub(crate) fn install_native_constants() {
         for (name, v) in consts {
             for ns in ["File::Constants", "File", "IO"] {
                 h.set_const(&format!("{ns}::{name}"), Value::Int(v));
+            }
+        }
+        for (name, v) in [("READABLE", 1), ("PRIORITY", 2), ("WRITABLE", 4)] {
+            h.set_const(&format!("IO::{name}"), Value::Int(v));
+        }
+        for (name, v) in crate::socket::CONSTANTS {
+            for ns in ["Socket", "Socket::Constants"] {
+                h.set_const(&format!("{ns}::{name}"), Value::Int(i64::from(*v)));
             }
         }
         // `Complex::I`, the imaginary unit.
@@ -27798,18 +27818,8 @@ fn dispatch_regexp(
             }
             Ok(new_arr(seen.into_iter().map(new_str).collect()))
         }
-        "to_s" => {
-            // `(?<on>-<off>:source)` — Ruby renders the on/off flag groups.
-            let flags = with_host(|h| h.regex_flags(recv)).unwrap_or_default();
-            let on: String = "mix".chars().filter(|c| flags.contains(*c)).collect();
-            let off: String = "mix".chars().filter(|c| !flags.contains(*c)).collect();
-            Ok(new_str(format!("(?{on}-{off}:{source})")))
-        }
-        "inspect" => {
-            let flags = with_host(|h| h.regex_flags(recv)).unwrap_or_default();
-            let f: String = "mix".chars().filter(|c| flags.contains(*c)).collect();
-            Ok(new_str(format!("/{source}/{f}")))
-        }
+        "to_s" => Ok(new_str(with_host(|h| h.to_s(recv)))),
+        "inspect" => Ok(new_str(with_host(|h| h.inspect(recv)))),
         _ => Err(no_method_error(recv, name)),
     }
 }
@@ -31885,18 +31895,11 @@ enum ReqMode {
 pub(crate) fn embedded_stdlib(name: &str) -> Option<&'static str> {
     let n = name.strip_suffix(".rb").unwrap_or(name);
     match n {
-        // `uri` and its sub-files all map to the bundled URI: the real uri gem
-        // splits into uri/common, uri/rfc2396_parser, etc., whose parser classes
-        // reference constants the bundle doesn't define (URI::REGEXP::PATTERN::
-        // ESCAPED). Serving the bundle for every sub-path keeps the gem's files
-        // from loading.
-        "uri" | "uri/common" | "uri/generic" | "uri/rfc2396_parser" | "uri/rfc3986_parser"
-        | "uri/http" | "uri/https" | "uri/ftp" | "uri/file" | "uri/ws" | "uri/wss" | "uri/ldap"
-        | "uri/mailto" => Some(include_str!("../stdlib/uri.rb")),
         "digest" => Some(include_str!("../stdlib/digest.rb")),
         "digest/md5" | "digest/sha1" | "digest/sha2" => Some("require 'digest'\n"),
         "ipaddr" => Some(include_str!("../stdlib/ipaddr.rb")),
         "json" | "json/ext" => Some(include_str!("../stdlib/json.rb")),
+        "socket" => Some(include_str!("../stdlib/socket.rb")),
         "strscan" => Some(include_str!("../stdlib/strscan.rb")),
         "rubygems/version" => Some(include_str!("../stdlib/rubygems_version.rb")),
         "yaml" | "psych" => Some(include_str!("../stdlib/yaml.rb")),
@@ -31919,6 +31922,35 @@ pub(crate) fn embedded_stdlib(name: &str) -> Option<&'static str> {
 /// by `require` name.
 fn reference_stdlib(name: &str) -> Option<&'static str> {
     Some(match name {
+        "uri" => include_str!("../stdlib/ruby/uri.rb"),
+        "uri/common" => include_str!("../stdlib/ruby/uri/common.rb"),
+        "uri/file" => include_str!("../stdlib/ruby/uri/file.rb"),
+        "uri/ftp" => include_str!("../stdlib/ruby/uri/ftp.rb"),
+        "uri/generic" => include_str!("../stdlib/ruby/uri/generic.rb"),
+        "uri/http" => include_str!("../stdlib/ruby/uri/http.rb"),
+        "uri/https" => include_str!("../stdlib/ruby/uri/https.rb"),
+        "uri/ldap" => include_str!("../stdlib/ruby/uri/ldap.rb"),
+        "uri/ldaps" => include_str!("../stdlib/ruby/uri/ldaps.rb"),
+        "uri/mailto" => include_str!("../stdlib/ruby/uri/mailto.rb"),
+        "uri/rfc2396_parser" => include_str!("../stdlib/ruby/uri/rfc2396_parser.rb"),
+        "uri/rfc3986_parser" => include_str!("../stdlib/ruby/uri/rfc3986_parser.rb"),
+        "uri/version" => include_str!("../stdlib/ruby/uri/version.rb"),
+        "uri/ws" => include_str!("../stdlib/ruby/uri/ws.rb"),
+        "uri/wss" => include_str!("../stdlib/ruby/uri/wss.rb"),
+        "net/http" => include_str!("../stdlib/ruby/net/http.rb"),
+        "net/https" => include_str!("../stdlib/ruby/net/https.rb"),
+        "net/protocol" => include_str!("../stdlib/ruby/net/protocol.rb"),
+        "net/http/exceptions" => include_str!("../stdlib/ruby/net/http/exceptions.rb"),
+        "net/http/generic_request" => include_str!("../stdlib/ruby/net/http/generic_request.rb"),
+        "net/http/header" => include_str!("../stdlib/ruby/net/http/header.rb"),
+        "net/http/proxy_delta" => include_str!("../stdlib/ruby/net/http/proxy_delta.rb"),
+        "net/http/request" => include_str!("../stdlib/ruby/net/http/request.rb"),
+        "net/http/requests" => include_str!("../stdlib/ruby/net/http/requests.rb"),
+        "net/http/response" => include_str!("../stdlib/ruby/net/http/response.rb"),
+        "net/http/responses" => include_str!("../stdlib/ruby/net/http/responses.rb"),
+        "net/http/status" => include_str!("../stdlib/ruby/net/http/status.rb"),
+        "open-uri" => include_str!("../stdlib/ruby/open-uri.rb"),
+        "resolv" => include_str!("../stdlib/ruby/resolv.rb"),
         "json/add/bigdecimal" => include_str!("../stdlib/ruby/json/add/bigdecimal.rb"),
         "json/add/complex" => include_str!("../stdlib/ruby/json/add/complex.rb"),
         "json/add/core" => include_str!("../stdlib/ruby/json/add/core.rb"),
@@ -32017,8 +32049,9 @@ pub(crate) fn is_builtin_lib(name: &str) -> bool {
             | "timeout"
             | "erb"
             | "etc"
-            | "socket"
             | "io/console"
+            | "io/wait"
+            | "io/nonblock"
             | "sqlite3"
             | "fiddle"
             // Core libs that are no-ops in modern Ruby (their classes are built
@@ -32178,22 +32211,27 @@ fn do_require(args: &[Value], mode: ReqMode) -> Result<Value, String> {
     // A pure-Ruby stdlib bundled into the binary (uri, csv, optparse, yaml, …):
     // compile+run its embedded source once, so a bare `require "uri"` works with
     // no external file — the installed `ruby` stays self-contained.
-    if mode == ReqMode::Require {
-        if let Some(src) = embedded_stdlib(&raw) {
-            // Deduped on the host, not in `$LOADED_FEATURES`: a bundled library
-            // has no path on disk, and the prelude loads one (`rubygems/version`)
-            // before user code runs — a synthetic entry there would make a script
-            // that counts its own requires see one it never made.
-            let name = raw.strip_suffix(".rb").unwrap_or(&raw);
-            if with_host(|h| h.embedded_stdlib_loaded(name)) {
-                return Ok(Value::Bool(false));
-            }
-            with_host(|h| h.mark_embedded_stdlib_loaded(name));
-            let prog = crate::compile(src).map_err(|e| raise_exc("SyntaxError", &e))?;
-            let main = crate::load_merged(prog);
-            crate::host::run_required_main(main)?;
-            return Ok(Value::Bool(true));
+    let bundled = match mode {
+        ReqMode::Require => Some(raw.clone()),
+        ReqMode::Relative => bundled_relative(&raw),
+        ReqMode::Load => None,
+    };
+    if let Some((name, src)) = bundled.and_then(|n| {
+        let name = n.strip_suffix(".rb").unwrap_or(&n).to_string();
+        embedded_stdlib(&name).map(|src| (name, src))
+    }) {
+        // Deduped on the host, not in `$LOADED_FEATURES`: a bundled library
+        // has no path on disk, and the prelude loads one (`rubygems/version`)
+        // before user code runs — a synthetic entry there would make a script
+        // that counts its own requires see one it never made.
+        if with_host(|h| h.embedded_stdlib_loaded(&name)) {
+            return Ok(Value::Bool(false));
         }
+        with_host(|h| h.mark_embedded_stdlib_loaded(&name));
+        let prog = crate::compile(src).map_err(|e| raise_exc("SyntaxError", &e))?;
+        let path = std::path::Path::new(BUNDLED_DIR).join(format!("{name}.rb"));
+        run_source_file(prog, &path, mode)?;
+        return Ok(Value::Bool(true));
     }
 
     // A known builtin library name is a no-op that reports success.
@@ -32235,15 +32273,40 @@ fn do_require(args: &[Value], mode: ReqMode) -> Result<Value, String> {
         record_feature(&abs_str);
     }
 
-    let dir = abs
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    crate::host::push_file_dir(dir);
+    run_source_file(prog, &abs, mode)?;
+    Ok(Value::Bool(true))
+}
+
+/// The directory a library bundled into the binary reports as its own.
+const BUNDLED_DIR: &str = "<stdlib>";
+
+/// The bundled library a `require_relative` inside a bundled library names.
+fn bundled_relative(raw: &str) -> Option<String> {
+    let dir = crate::host::current_file_dir()?;
+    let mut path = dir.strip_prefix(BUNDLED_DIR).ok()?.to_path_buf();
+    for part in std::path::Path::new(raw).components() {
+        match part {
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => path.push(part),
+        }
+    }
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// Merge the program read from `path` onto the host and run its top level.
+fn run_source_file(
+    prog: crate::compiler::Program,
+    path: &std::path::Path,
+    mode: ReqMode,
+) -> Result<(), String> {
+    crate::host::push_file_dir(path.parent().unwrap_or(std::path::Path::new(".")).into());
     // `__FILE__` inside a required file is that file's own (absolute) path.
     // Pushed before the program is merged, so the methods and blocks it
     // defines record this file as theirs.
-    crate::host::push_file_path(abs_str.clone());
+    crate::host::push_file_path(path.to_string_lossy().into_owned());
     let main = crate::load_merged(prog);
     // While the file runs, the `require` call is a frame of its own between
     // the file's `<top (required)>` and the caller, as in MRI.
@@ -32255,8 +32318,7 @@ fn do_require(args: &[Value], mode: ReqMode) -> Result<Value, String> {
     let r = crate::host::run_required_main(main);
     crate::host::clear_native_frame();
     crate::host::pop_file_dir();
-    r?;
-    Ok(Value::Bool(true))
+    r.map(|_| ())
 }
 
 // ---- Byte strings, Array#pack / String#unpack ----------------------------
@@ -33722,6 +33784,27 @@ fn visibility_directive(name: &str) -> Option<crate::host::Visibility> {
     }
 }
 
+/// `module_function(*names)`: each named instance method becomes a method of the
+/// module `cls` itself too.
+fn module_functions(cls: &str, names: &[Value]) {
+    for a in names {
+        let m = name_of(a);
+        with_host(|h| {
+            if let Some((def, _)) = h.find_method_owner(cls, &m) {
+                h.add_class_method(cls, &m, def);
+            }
+        });
+    }
+}
+
+/// The mode a bare directive switches a class body to.
+fn def_mode_directive(name: &str) -> Option<crate::host::DefMode> {
+    match name {
+        "module_function" => Some(crate::host::DefMode::ModuleFunction),
+        _ => visibility_directive(name).map(crate::host::DefMode::Visible),
+    }
+}
+
 /// The CLASS-method spellings, which write a different map. There is no
 /// `protected_class_method` in Ruby — a singleton method has no sibling
 /// receiver for `protected` to make sense of — so the pair is exhaustive.
@@ -33753,6 +33836,12 @@ fn define_attributes(cls: &str, directive: &str, args: &[Value]) -> Value {
                 names.push(h.new_symbol(&format!("{field}=")));
             }
         });
+        if reader {
+            crate::host::apply_def_mode(cls, &field);
+        }
+        if writer {
+            crate::host::apply_def_mode(cls, &format!("{field}="));
+        }
     }
     new_arr(names)
 }

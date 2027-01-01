@@ -188,3 +188,74 @@ fn a_socket_reads_like_any_stream_and_fails_with_errno() {
          \"Address already in use - bind(2) for \\\"127.0.0.1\\\" port N\", Errno::ECONNREFUSED]"
     );
 }
+
+/// `net/http` and `open-uri` against a server in the same program: GET, a form
+/// POST, basic auth, a chunked body, an error status and a redirect. Expected
+/// output captured from ruby 4.0.10.
+#[test]
+fn net_http_and_open_uri_talk_to_a_local_server() {
+    let src = r##"require "socket"
+require "net/http"
+require "open-uri"
+server = TCPServer.new("127.0.0.1", 0)
+base = "http://127.0.0.1:#{server.addr[1]}"
+Thread.new do
+  loop do
+    c = server.accept
+    line = c.gets.chomp
+    headers = {}
+    until (h = c.gets.chomp).empty?
+      k, v = h.split(": ", 2)
+      headers[k.downcase] = v
+    end
+    sent = c.read(headers["content-length"].to_i)
+    status, extra, body =
+      case line
+      when /redir/ then ["302 Found", "Location: /ok\r\n", ""]
+      when /nope/ then ["404 Not Found", "", "no"]
+      when /chunk/ then ["200 OK", "Transfer-Encoding: chunked\r\n", "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"]
+      else ["200 OK", "Content-Type: text/plain; charset=utf-8\r\n", [line, headers["authorization"], sent].join("|")]
+      end
+    extra += "Content-Length: #{body.bytesize}\r\n" unless extra.include?("chunked")
+    c.write "HTTP/1.1 #{status}\r\n#{extra}Connection: close\r\n\r\n#{body}"
+    c.close
+  end
+end
+uri = URI("#{base}/a?b=1")
+out = []
+out << Net::HTTP.get(uri)
+res = Net::HTTP.get_response(uri)
+out << [res.class, res.code, res.message, res.content_type, res.type_params]
+out << Net::HTTP.post_form(uri, "q" => "a b", "z" => "1").body
+out << Net::HTTP.start(uri.host, uri.port) { |http|
+  req = Net::HTTP::Put.new("/p")
+  req.basic_auth "u", "p"
+  req.body = "xy"
+  http.request(req).body
+}
+out << Net::HTTP.get(URI("#{base}/chunk"))
+missing = Net::HTTP.get_response(URI("#{base}/nope"))
+out << [missing.class, (missing.value rescue [$!.class, $!.message])]
+out << URI.open("#{base}/redir") { |f| [f.class, f.status, f.base_uri.path, f.read] }
+out << (URI.open("#{base}/nope") rescue [$!.class, $!.message])
+puts out.map(&:inspect)
+"##;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ruby"))
+        .args(["-e", src])
+        .output()
+        .expect("spawn ruby");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        r##""GET /a?b=1 HTTP/1.1||"
+[Net::HTTPOK, "200", "OK", "text/plain", {"charset" => "utf-8"}]
+"POST /a?b=1 HTTP/1.1||q=a+b&z=1"
+"PUT /p HTTP/1.1|Basic dTpw|xy"
+"abcde"
+[Net::HTTPNotFound, [Net::HTTPClientException, "404 \"Not Found\""]]
+[StringIO, ["200", "OK"], "/ok", "GET /ok HTTP/1.1||"]
+[OpenURI::HTTPError, "404 Not Found"]
+"##,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

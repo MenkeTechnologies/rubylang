@@ -1142,6 +1142,7 @@ impl Compiler {
             if self.debug && s.line != 0 {
                 b.emit(Op::Extended(crate::host::ext::DBG_LINE, 0), s.line);
             }
+            let known = self.scope_locals.last().cloned().unwrap_or_default();
             // Tag a compile error with the statement's source line so loader walls
             // in deep gem trees are locatable (`line N: <error>`).
             self.compile_expr(b, &s.expr).map_err(|e| {
@@ -1153,8 +1154,44 @@ impl Compiler {
             })?;
             if i + 1 < body.len() {
                 b.emit(Op::Pop, 0);
+                self.declare_locals(b, &s.expr, &known)?;
             }
         }
+        Ok(())
+    }
+
+    /// Give the locals the statement `e` may not have reached (`r = 1 if c`) a
+    /// nil in this scope, where they belong from here on: a block that assigns
+    /// one later writes to it, rather than making a local of its own. `known`
+    /// are the scope's locals before the statement.
+    fn declare_locals(
+        &mut self,
+        b: &mut ChunkBuilder,
+        e: &Expr,
+        known: &std::collections::HashSet<String>,
+    ) -> Result<(), String> {
+        if matches!(e, Expr::Assign(..) | Expr::MultiAssign { .. }) {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        for_locals_expr(e, &mut names);
+        for name in names {
+            if known.contains(&name) || name.starts_with("__") || self.local_slot(&name).is_some() {
+                continue;
+            }
+            self.declare_local(b, name)?;
+        }
+        Ok(())
+    }
+
+    /// Set the local `name` to nil unless it has a value.
+    fn declare_local(&mut self, b: &mut ChunkBuilder, name: String) -> Result<(), String> {
+        self.kstr(b, &name);
+        b.emit(Op::CallBuiltin(ops::DEFINED, 1), 0);
+        let skip = b.emit(Op::JumpIfTrue(0), 0);
+        self.compile_assign(b, &Expr::Var(VarKind::Local, name), &Expr::Nil)?;
+        b.emit(Op::Pop, 0);
+        b.patch_jump(skip, b.current_pos());
         Ok(())
     }
 
@@ -1775,7 +1812,15 @@ impl Compiler {
                             line: 0,
                         }),
                     };
-                    self.compile_expr(b, &call)?;
+                    // Constants the body assigns are the singleton class's own.
+                    let nested = self.nesting.last().filter(|_| recv.is_none()).cloned();
+                    self.nesting
+                        .extend(nested.as_ref().map(|n| format!("#<Class:{n}>")));
+                    let compiled = self.compile_expr(b, &call);
+                    if nested.is_some() {
+                        self.nesting.pop();
+                    }
+                    compiled?;
                     if !matches!(body.last().map(|s| &s.expr), Some(Expr::Def { .. })) {
                         return Ok(());
                     }
@@ -2671,13 +2716,8 @@ impl Compiler {
                 declare.push(n);
             }
         }
-        for name in &declare {
-            self.kstr(b, name);
-            b.emit(Op::CallBuiltin(ops::DEFINED, 1), 0);
-            let skip = b.emit(Op::JumpIfTrue(0), 0);
-            self.compile_assign(b, &Expr::Var(VarKind::Local, name.clone()), &Expr::Nil)?;
-            b.emit(Op::Pop, 0);
-            b.patch_jump(skip, b.current_pos());
+        for name in declare {
+            self.declare_local(b, name)?;
         }
 
         let mut inner = vec![Stmt::from(Expr::Assign(
@@ -3033,6 +3073,17 @@ impl Compiler {
         self.compile_proc_body_arity(body, params, splat, None, 0)
     }
 
+    /// A clause of a `begin`: a chunk of its own, but no scope of its own — what
+    /// it assigns is a local of the enclosing scope from there on, whether or
+    /// not the assignment ran.
+    fn compile_begin_clause(&mut self, body: &[Stmt]) -> Result<usize, String> {
+        let id = self.compile_proc_body(body, &[], None)?;
+        if let Some(frame) = self.scope_locals.last_mut() {
+            frame.extend(for_body_locals(body));
+        }
+        Ok(id)
+    }
+
     /// As [`compile_proc_body`], with the written parameter shape a lambda is
     /// arity-checked against. `None` (a synthesized block) means every param is
     /// a plain required positional.
@@ -3240,6 +3291,8 @@ impl Compiler {
                         "protected" => Visibility::Protected,
                         _ => Visibility::Public,
                     };
+                    // The body itself runs it too, for a `def` nested in an `if`.
+                    init_body.push(stmt.clone());
                 }
                 // `private :a, :b` / `public :a` — set the visibility of methods
                 // already defined in this body. A name defined later in the same
@@ -3270,9 +3323,7 @@ impl Compiler {
                     init_body.push(stmt.clone());
                 }
                 // Bare `module_function` (parses as a local read) turns on the mode.
-                // Also emit it to the runtime body so the module is flagged for the
-                // class-method fallback (covers `def`s the compiler can't promote
-                // because they are nested in an `if`/`else`).
+                // Also emit it to the runtime body, for a `def` nested in an `if`.
                 Expr::Var(VarKind::Local, v) if v == "module_function" => {
                     module_function_mode = true;
                     init_body.push(stmt.clone());
@@ -3418,6 +3469,7 @@ impl Compiler {
                 // `class << self … end` — its `def`s are class (singleton)
                 // methods, the same as `def self.x`.
                 Expr::SingletonClass { recv: None, body } => {
+                    self.nesting.push(format!("#<Class:{qname}>"));
                     let mut sc_nondefs: Vec<Stmt> = Vec::new();
                     for s in body {
                         match &s.expr {
@@ -3456,26 +3508,14 @@ impl Compiler {
                             _ => sc_nondefs.push(s.clone()),
                         }
                     }
+                    self.nesting.pop();
                     if !sc_nondefs.is_empty() {
-                        // `self.singleton_class.class_eval { <nondefs> }` — deferred
-                        // to `init_body`, which runs with `self` = the class.
+                        // Run on the singleton class from `init_body`, which has
+                        // `self` = the class.
                         init_body.push(
-                            Expr::Call {
-                                recv: Some(Box::new(Expr::Call {
-                                    recv: Some(Box::new(Expr::SelfExpr)),
-                                    name: "singleton_class".into(),
-                                    args: Vec::new(),
-                                    block: None,
-                                })),
-                                name: "class_eval".into(),
-                                args: Vec::new(),
-                                block: Some(Block {
-                                    params: Vec::new(),
-                                    splat: None,
-                                    body: sc_nondefs,
-                                    arity: None,
-                                    line: 0,
-                                }),
+                            Expr::SingletonClass {
+                                recv: None,
+                                body: sc_nondefs,
                             }
                             .into(),
                         );
@@ -3670,10 +3710,10 @@ impl Compiler {
         if !self.loops.is_empty() {
             self.redo_ok = true;
         }
-        let body_id = self.compile_proc_body(body, &[], None)?;
+        let body_id = self.compile_begin_clause(body)?;
         let mut rdefs = Vec::new();
         for r in rescues {
-            let rid = self.compile_proc_body(&r.body, &[], None)?;
+            let rid = self.compile_begin_clause(&r.body)?;
             // A `rescue *expr` splat compiles to a zero-arg proc returning the
             // class (or array of classes) to match at runtime.
             // So does a constant whose meaning depends on where it is read: one
@@ -3696,7 +3736,7 @@ impl Compiler {
                 None
             } else {
                 let list = Stmt::from(Expr::Array(runtime));
-                Some(self.compile_proc_body(&[list], &[], None)?)
+                Some(self.compile_begin_clause(&[list])?)
             };
             rdefs.push(RescueDef {
                 classes,
@@ -3705,7 +3745,7 @@ impl Compiler {
             });
         }
         let ensure_id = match ensure {
-            Some(e) => Some(self.compile_proc_body(e, &[], None)?),
+            Some(e) => Some(self.compile_begin_clause(e)?),
             None => None,
         };
         self.redo_ok = saved_redo;

@@ -3,11 +3,114 @@
 //! on it; this module adds what is specific to sockets.
 
 use crate::builtins::{errno_class, raise_exc, raise_exc_with, strerror_text, to_int};
-use crate::host::{call_proc, io_id, with_host, IoCell};
+use crate::host::{call_proc, io_id, with_host, IoCell, RKey};
 use crate::io::{self, dispatch_io, errno_error, fileno, last_errno, Mode, Stream};
 use fusevm::Value;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
+use std::time::Duration;
+
+/// The `Socket` constants, with the platform's own values.
+pub const CONSTANTS: &[(&str, libc::c_int)] = &[
+    ("AF_INET", libc::AF_INET),
+    ("AF_INET6", libc::AF_INET6),
+    ("AF_UNIX", libc::AF_UNIX),
+    ("AF_UNSPEC", libc::AF_UNSPEC),
+    ("PF_INET", libc::PF_INET),
+    ("PF_INET6", libc::PF_INET6),
+    ("PF_UNIX", libc::PF_UNIX),
+    ("SOCK_STREAM", libc::SOCK_STREAM),
+    ("SOCK_DGRAM", libc::SOCK_DGRAM),
+    ("SOMAXCONN", libc::SOMAXCONN),
+    ("SHUT_RD", libc::SHUT_RD),
+    ("SHUT_WR", libc::SHUT_WR),
+    ("SHUT_RDWR", libc::SHUT_RDWR),
+    ("IPPROTO_IP", libc::IPPROTO_IP),
+    ("IPPROTO_IPV6", libc::IPPROTO_IPV6),
+    ("IPPROTO_TCP", libc::IPPROTO_TCP),
+    ("IPPROTO_UDP", libc::IPPROTO_UDP),
+    ("SOL_SOCKET", libc::SOL_SOCKET),
+    ("SO_BROADCAST", libc::SO_BROADCAST),
+    ("SO_KEEPALIVE", libc::SO_KEEPALIVE),
+    ("SO_RCVBUF", libc::SO_RCVBUF),
+    ("SO_REUSEADDR", libc::SO_REUSEADDR),
+    ("SO_REUSEPORT", libc::SO_REUSEPORT),
+    ("SO_SNDBUF", libc::SO_SNDBUF),
+    ("TCP_NODELAY", libc::TCP_NODELAY),
+];
+
+/// A `setsockopt` level or option: its number, or its name with or without one
+/// of `prefixes`.
+fn constant_arg(v: &Value, prefixes: &[&str], unknown: &str) -> Result<libc::c_int, String> {
+    let Some(name) = with_host(|h| h.as_symbol(v).or_else(|| h.as_str(v))) else {
+        return Ok(to_int(v)? as libc::c_int);
+    };
+    let names = |c: &str| {
+        c == name
+            || prefixes
+                .iter()
+                .any(|p| c.strip_prefix(p) == Some(name.as_str()))
+    };
+    CONSTANTS
+        .iter()
+        .find(|(c, _)| prefixes.iter().any(|p| c.starts_with(p)) && names(c))
+        .map(|(_, n)| *n)
+        .ok_or_else(|| raise_exc("SocketError", &format!("{unknown}: {name}")))
+}
+
+/// `setsockopt(level, name, value)`: the value an Integer, true/false, or the
+/// bytes of a String.
+fn setsockopt(recv: &Value, args: &[Value]) -> Result<Value, String> {
+    let [level, name, value] = args else {
+        return Err(raise_exc(
+            "ArgumentError",
+            &format!(
+                "wrong number of arguments (given {}, expected 3)",
+                args.len()
+            ),
+        ));
+    };
+    let level = constant_arg(level, &["SOL_", "IPPROTO_"], "unknown protocol level")?;
+    let (prefix, unknown) = match level {
+        libc::IPPROTO_TCP => ("TCP_", "unknown TCP level option name"),
+        _ => ("SO_", "unknown socket level option name"),
+    };
+    let name = constant_arg(name, &[prefix], unknown)?;
+    let bytes = match value {
+        Value::Bool(b) => libc::c_int::from(*b).to_ne_bytes().to_vec(),
+        v if with_host(|h| h.as_str(v)).is_some() => with_host(|h| h.string_bytes(v)),
+        v => (to_int(v)? as libc::c_int).to_ne_bytes().to_vec(),
+    };
+    // SAFETY: the pointer and length are of the live `bytes`.
+    let r = unsafe {
+        libc::setsockopt(
+            fileno(recv)?,
+            level,
+            name,
+            bytes.as_ptr().cast(),
+            bytes.len() as libc::socklen_t,
+        )
+    };
+    match r {
+        0 => Ok(Value::Int(0)),
+        _ => Err(errno_error(last_errno(), "", Some("setsockopt(2)"))),
+    }
+}
+
+/// Connect to `host`, each of its addresses in turn, for at most `limit`.
+fn connect(host: &str, port: u16, limit: Option<Duration>) -> std::io::Result<TcpStream> {
+    let Some(limit) = limit else {
+        return TcpStream::connect((host, port));
+    };
+    let mut last = std::io::Error::from(std::io::ErrorKind::TimedOut);
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, limit) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
 
 /// Parse a TCP port from an Integer or a numeric String argument.
 fn port_arg(v: &Value) -> Result<u16, String> {
@@ -90,12 +193,29 @@ pub fn class_new(
         let local = l.local_addr().ok();
         alloc(l.into_raw_fd(), "TCPServer", local)
     } else {
+        let limit = match args.last() {
+            Some(kw) if with_host(|h| h.is_kwargs(kw)) => {
+                let given = with_host(|h| h.as_hash(kw)).unwrap_or_default();
+                ["open_timeout", "connect_timeout"]
+                    .iter()
+                    .filter_map(|k| given.get(&RKey::Sym(k.to_string())))
+                    .find(|v| !matches!(v, Value::Undef))
+                    .map(crate::thread::duration_arg)
+                    .transpose()?
+            }
+            _ => None,
+        };
         let [h, p, ..] = args else {
             return Err(raise_exc("ArgumentError", "wrong number of arguments"));
         };
         let (host, port) = (host_arg(h, "127.0.0.1"), port_arg(p)?);
-        let s = crate::host::gvl_blocking(|| TcpStream::connect((host.as_str(), port)))
-            .map_err(|e| socket_error("connect(2)", &host, port, &e))?;
+        let s = crate::host::gvl_blocking(|| connect(&host, port, limit)).map_err(|e| {
+            if limit.is_some() && e.kind() == std::io::ErrorKind::TimedOut {
+                let text = format!("user specified timeout for {host}:{port}");
+                return raise_exc("IO::TimeoutError", &text);
+            }
+            socket_error("connect(2)", &host, port, &e)
+        })?;
         let local = s.local_addr().ok();
         alloc(s.into_raw_fd(), "TCPSocket", local)
     };
@@ -174,6 +294,7 @@ pub fn dispatch(
                 "Resource temporarily unavailable - accept(2) would block",
             ))
         }
+        "setsockopt" => setsockopt(recv, args),
         "listen" if cls == "TCPServer" => {
             // SAFETY: takes no pointers.
             unsafe { libc::listen(fileno(recv)?, to_int(&args[0])? as libc::c_int) };

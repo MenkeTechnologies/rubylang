@@ -3947,9 +3947,16 @@ fn scan_interp_with(
             flush_escaped_bytes(&mut lit, &mut bytes, &mut parts);
         }
         if b[i] == b'\\' && i + 1 < b.len() {
+            // A regexp's escapes are the pattern's own, read by the regex engine.
+            if !string {
+                let end = i + 1 + utf8_len(b[i + 1]);
+                lit.push_str(&raw[i..end]);
+                i = end;
+                continue;
+            }
             let n = b[i + 1];
             // `\NNN` — one to three octal digits → a byte (`"\101"` is `"A"`).
-            if string && (b'0'..=b'7').contains(&n) {
+            if (b'0'..=b'7').contains(&n) {
                 let mut j = i + 1;
                 let mut val = 0u32;
                 while j < b.len() && j < i + 4 && (b'0'..=b'7').contains(&b[j]) {
@@ -3985,11 +3992,7 @@ fn scan_interp_with(
                         count += 1;
                     }
                     if count > 0 {
-                        if string {
-                            bytes.push(val as u8);
-                        } else {
-                            lit.push(char::from_u32(val).unwrap_or('\u{fffd}'));
-                        }
+                        bytes.push(val as u8);
                         i = j;
                         continue;
                     }
@@ -4020,12 +4023,10 @@ fn scan_interp_with(
                     i = j;
                     continue;
                 }
-                // A string literal (not a regexp, whose escapes the regex
-                // engine reads) also decodes the rest of MRI's escapes.
                 // Backslash-newline joins the lines.
-                b'\n' if string => {}
+                b'\n' => {}
                 // `\cx` / `\C-x` — the control character (`\c?` is DEL).
-                b'c' | b'C' if string => {
+                b'c' | b'C' => {
                     let at = if n == b'c' { i + 2 } else { i + 3 };
                     let ok = n == b'c' || b.get(i + 2) == Some(&b'-');
                     match b.get(at) {
@@ -4042,15 +4043,11 @@ fn scan_interp_with(
                     }
                 }
                 // Any other escaped character is itself (`"\q"` is `"q"`).
-                _ if string => {
+                _ => {
                     let ch = raw[i + 1..].chars().next().unwrap_or('\\');
                     lit.push(ch);
                     i += 1 + ch.len_utf8();
                     continue;
-                }
-                other => {
-                    lit.push('\\');
-                    lit.push(other as char);
                 }
             }
             i += 2;

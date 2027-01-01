@@ -208,6 +208,35 @@ fn percent_delim(c: u8) -> bool {
     c.is_ascii_punctuation() && c != b'='
 }
 
+/// A regexp literal's body as its `source`: an escaped newline joins the lines,
+/// and a backslash goes when it only escaped the delimiter `close` (one that is
+/// not itself pattern syntax) or a non-ASCII character.
+fn regexp_body(body: &str, close: u8) -> String {
+    let b = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        if b[i] == b'#' && b.get(i + 1) == Some(&b'{') {
+            i = interpolation_end(b, i + 2).unwrap_or(b.len());
+        } else if b[i] == b'\\' && i + 1 < b.len() {
+            let c = b[i + 1];
+            i += 1 + utf8_len(c);
+            if c == b'\n' {
+                continue;
+            }
+            if !c.is_ascii() || c == close && !b"$*+.?^|)]}>".contains(&c) {
+                out.push_str(&body[start + 1..i]);
+                continue;
+            }
+        } else {
+            i += utf8_len(b[i]);
+        }
+        out.push_str(&body[start..i]);
+    }
+    out
+}
+
 /// Newlines in a skipped stretch of source.
 fn count_lines(b: &[u8]) -> u32 {
     b.iter().filter(|c| **c == b'\n').count() as u32
@@ -991,7 +1020,10 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                         {
                             i += 1;
                         }
-                        Tok::Regex(body, src[fstart..i].to_string())
+                        Tok::Regex(
+                            regexp_body(&body, closing_delim(open)),
+                            src[fstart..i].to_string(),
+                        )
                     }
                 };
                 out.push(Token {
@@ -1334,7 +1366,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 }
                 let flags = src[fstart..i].to_string();
                 out.push(Token {
-                    kind: Tok::Regex(pat, flags),
+                    kind: Tok::Regex(regexp_body(&pat, b'/'), flags),
                     line,
                     space: core::mem::take(&mut sp),
                 });

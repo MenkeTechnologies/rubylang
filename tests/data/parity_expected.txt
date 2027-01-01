@@ -11632,3 +11632,174 @@ nil
 15
 "SIGTERM"
 "wrong number of arguments (given 0, expected 1)"
+#==#
+e
+7
+7
+7
+7
+7
+7
+7
+7
+9
+[2, 4]
+4
+3
+"a"
+nil
+2
+2
+2
+1
+:ok
+3
+"q"
+5
+"two"
+"one"
+8
+#==#
+nil
+nil
+nil
+nil
+[nil, 2]
+[1, nil, RuntimeError]
+[9, 3]
+[nil]
+nil
+"w"
+nil
+5
+6
+7
+2
+8
+nil
+5
+#==#
+/\bq\b/
+"\\bq\\b"
+2
+0
+"\\nq\\t\\s\\d\\x41\\u0041\\0"
+0
+0
+/a\/b/
+"a/b"
+"(?-mix:a\\/b)"
+/a\/b/
+"a\\/b"
+"(?-mix:a\\/b)"
+/a\/b/
+"a/b"
+"(?-mix:a\\/b)"
+/a!b/
+"a!b"
+"(?-mix:a!b)"
+/ab/
+"ab"
+"(?-mix:ab)"
+/é/
+"é"
+"(?-mix:é)"
+/a\<b\>/
+"a\\<b\\>"
+"(?-mix:a\\<b\\>)"
+/\#{x}\/\/\//
+/(?-mix:a\/b)\#/
+/a\/b|(?-mix:c\/d)/
+#==#
+3
+2
+[1, 2, [:a, :b]]
+7
+private method 'priv' called for an instance of C1
+protected method 'w' called for an instance of C1
+[[:pub, :q], [:priv, :z], [:w, :dm]]
+private method 's' called for an instance of C2
+1
+private method 'hid' called for an instance of S1
+private method 'n' called for an instance of C4
+private method 'at' called for an instance of C4
+private method 'dd' called for an instance of C5
+2
+#==#
+"%C3%A9%7E"
+"%C3"
+"%C3%A9%7E"
+[:Bar]
+1
+NameError
+[:Foo]
+1
+"a�"
+"a�"
+"a�"
+"INS: 5 === INS does not return true"
+"{a: INS}: 5 === INS does not return true"
+"{a: INS}: key not found: :b"
+"a\xC3"
+#<Encoding:BINARY (ASCII-8BIT)>
+"\xC3\xC3"
+#<Encoding:BINARY (ASCII-8BIT)>
+"\xC3\xA9UTF-8"
+#<Encoding:BINARY (ASCII-8BIT)>
+"x"
+"\"x\": 1 === \"x\" does not return true"
+"[1, \"a\"]"
+"NoMatchingPatternError"
+#==#
+[URI::HTTP, "http", nil, "a", "a", 80, "/b", nil, "c", "d", "http://a/b?c#d", "http://a/b?c#d"]
+[URI::HTTPS, "https", "u:p", "h", "h", 8443, "/x", nil, nil, nil, "https://u:p@h:8443/x", "https://u:p@h:8443/x"]
+[URI::FTP, "ftp", nil, "f", "f", 21, "a", nil, nil, nil, "ftp://f/a;type=i", "ftp://f/a;type=i"]
+[URI::MailTo, "mailto", nil, nil, nil, nil, nil, "a@b.c?subject=x", nil, nil, "mailto:a@b.c?subject=x", "mailto:a@b.c?subject=x"]
+[URI::LDAP, "ldap", nil, "l", "l", 389, "/dc=x", nil, "a?sub", nil, "ldap://l/dc=x?a?sub", "ldap://l/dc=x?a?sub"]
+[URI::Generic, "urn", nil, nil, nil, nil, nil, "x:y", nil, nil, "urn:x:y", "urn:x:y"]
+[URI::File, "file", nil, "", "", nil, "/etc/p", nil, nil, nil, "file:///etc/p", "file:///etc/p"]
+[URI::Generic, nil, nil, "h", "h", nil, "/p", nil, nil, nil, "//h/p", "//h/p"]
+[URI::Generic, nil, nil, nil, nil, nil, "../x", nil, nil, nil, "../x", "../x"]
+[URI::WS, "ws", nil, "h", "h", 80, "/c", nil, nil, nil, "ws://h/c", "ws://h/c"]
+[URI::WSS, "wss", nil, "h", "h", 443, "", nil, nil, nil, "wss://h", "wss://h/"]
+[URI::HTTP, "http", nil, "[::1]", "::1", 80, "/x", nil, nil, nil, "http://[::1]/x", "http://[::1]/x"]
+[URI::HTTP, "http", nil, "Ex.COM", "Ex.COM", 80, "/%7Efoo", nil, nil, nil, "http://Ex.COM/%7Efoo", "http://ex.com/%7Efoo"]
+URI::InvalidURIError: bad URI (is not URI?): "http://a b/"
+URI::InvalidURIError: bad URI (is not URI?): "http://a/b c"
+URI::InvalidURIError: bad URI (is not URI?): "http://foo/%zz"
+URI::InvalidURIError: bad URI (is not URI?): "http://a:xx/"
+"http://a/b/g"
+["g:h", "http://a/b/c/g", "http://a/b/c/g", "http://a/b/c/g/", "http://a/g", "http://g", "http://a/b/c/d;p?y", "http://a/b/c/g?y", "http://a/b/c/d;p?q#s", "http://a/b/c/;x", "http://a/b/c/d;p?q", "http://a/b/c/", "http://a/b/", "http://a/g", "http://a/b/c/y"]
+"a=1+2&b&c=x&c=y&d=%C3%A9%7E*-._"
+"a=1&b=2&b=3"
+[["a", "1"], ["b", "é x"], ["c", ""], ["d", ""]]
+"a+b%26%C3%A9%2F%7E*"
+"a%20b%26%C3%A9%2F%7E*"
+"a b+c"
+ArgumentError: invalid %-encoding (%zz)
+["http://a.b/c"]
+["http", "u", "h", "1", nil, "/p", nil, "q", "f"]
+"http://h/p?q=1"
+URI::InvalidComponentError: bad component(expected absolute path component): p
+"/p/?x\"\""
+URI::InvalidComponentError: bad component(expected host component): é
+"https://h:1/q?a=b"
+1
+"d/e"
+#<URI::HTTP http://a/c>
+"#<URI::HTTP http://a/b>"
+["FILE", "FTP", "HTTP", "HTTPS", "LDAP", "LDAPS", "MAILTO", "WS", "WSS"]
+["a", 80]
+URI::RFC3986_Parser
+"a%20b[%C3%A9]"
+"a b"
+"mailto:a@b.c?subject=hi"
+NoMatchingPatternError: #<URI::HTTP http://h:8/p>: #<URI::HTTP http://h:8/p> does not respond to #deconstruct_keys
+0
+"up"
+URI::InvalidURIError: bad URI (is not URI?): nil
+ArgumentError: bad argument (expected URI object or URI string)
+true
+"http://h/z"
+"y"
+"http://h/p"

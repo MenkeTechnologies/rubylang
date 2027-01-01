@@ -9763,3 +9763,156 @@ t { SignalException.exception("INT") }
 begin; raise Interrupt; rescue Interrupt => e; p e.signo, e.message; end
 begin; raise SignalException, "TERM"; rescue SignalException => e; p e.signo, e.message; end
 begin; raise SignalException; rescue ArgumentError => e; p e.message; end
+#==#
+class H
+  def s1; if block_given?; begin; return yield(self); ensure; 1; end; end; self; end
+  def s2; if block_given?; begin; return yield(self); ensure; fin; end; end; self; end
+  def s3; begin; return 7; ensure; fin; end; self; end
+  def s4; begin; return 7; rescue; fin; end; self; end
+  def s5; begin; return 7; ensure; [1].each { |x| x }; end; self; end
+  def s6; begin; return 7; ensure; puts "e"; end; self; end
+  def s7; begin; return 7; ensure; begin; 1; rescue; end; end; self; end
+  def s8; begin; return 7; ensure; fin2(3); end; self; end
+  def fin = @a = false
+  def fin2(x); return x; end
+end
+h = H.new
+p h.s1 { 7 }, h.s2 { 7 }, h.s3, h.s4, h.s5, h.s6, h.s7, h.s8
+def w; [1].each { begin; break; ensure; "#{1}".then { 2 }; end }; 9; end
+p w
+p [1,2].map { |x| begin; next x * 2; ensure; x.then { 5 }; end }
+def t; yield; ensure; z(1); end
+def z(q) = q
+p(t { 4 })
+p catch(:a) { begin; throw :a, 3; ensure; z(1); end }
+def x1; begin; raise "a"; ensure; (raise "b" rescue 1); end; end
+begin; x1; rescue => e; p e.message, e.cause, e.backtrace.size; end
+def x2; begin; return 1; ensure; return 2; end; end; p x2
+def x3; begin; raise "q"; ensure; return 2; end; end; p x3
+def x4; [1,2].each { |x| begin; return x; ensure; [3].each { |y| y }; z(1); end }; end; p x4
+def x5; while true; begin; break; ensure; z(1); end; end; :ok; end; p x5
+def x6; i = 0; while i < 3; i += 1; begin; next; ensure; z(1); end; end; i; end; p x6
+def x7; begin; raise "q"; ensure; begin; z(1); raise "in"; rescue => e; e.message; end; end; end; begin; x7; rescue => e; p e.message; end
+def x8; begin; 5; ensure; z(6); end; end; p x8
+begin; begin; raise "one"; ensure; raise "two"; end; rescue => e; p e.message, e.cause&.message; end
+x = begin; Integer("z"); rescue; z(0); 8; ensure; z(9); end; p x
+#==#
+if false; begin; h = 1; rescue; end; end; p h
+def f; if false; begin; h = 1; rescue; end; end; h; end; p f
+begin; raise; h2=1; rescue; end; p h2
+if false; begin; rescue => e; end; end; p e
+p [1,2].map { |v| begin; raise if v==1; q = v; rescue; end; q }
+def g; begin; a = 1; raise; b = 2; rescue => e; end; [a,b,e.class]; end; p g
+def m = 9
+def k; begin; x = m; m = 3; raise; rescue; end; [x, m]; end; p k
+def n; begin; raise; c = 2; rescue; c; ensure; d = [c]; p d; end; end; p n
+class LC; begin; raise; zz = 1; rescue; end; W = zz || "w"; p W; end
+p((begin; raise; s = 1; rescue; s; end))
+def a; if false; r = 2; end; [1].each { r = 5 }; r; end; p a
+def b; r = 2 if false; [1].each { [2].each { r = 6 } }; r; end; p b
+if false; t = 1; end
+[1].each { t = 7 }; p t
+def c; case 1; when 2; u = 1; end; 3.times { |i| u = i }; u; end; p c
+def d; begin; raise; v = 1; rescue; end; l = -> { v = 8 }; l.(); v; end; p d
+def e; while false; w = 1; end; [1].each { w = 9 }; w; end; p e
+def f2; if true; y = 4; end; [1].each { y += 1 }; y; end; p f2
+#==#
+x = "q"
+p(/\b#{x}\b/, /\b#{x}\b/.source, "a q" =~ /\b#{x}\b/, /\\#{x}/ =~ "\\q", /\n#{x}\t\s\d\x41\u0041\0/.source, /#{x}\.\*/ =~ "q.*", /[\[\]]#{x}/ =~ "]q")
+r = [/a\/b/, %r{a\/b}, Regexp.new("a/b"), %r!a\!b!, /a\
+b/, /\é/, %r<a\<b\>>]
+r.each { |x| p x, x.source, x.to_s }
+p(/\#{x}\/#{"/"}\//, /#{/a\/b/}\#/, Regexp.union("a/b", /c\/d/))
+#==#
+def t; p yield; rescue NoMethodError => e; puts e.message.gsub(/0x\h+/, "XX"); end
+M1 = Module.new do
+  module_function
+  def []=(k, v); (@h ||= {})[k] = v; end
+  def [](k) = @h[k]
+  def foo = 3
+end
+t { M1.foo }
+t { M1[1] = 2; M1[1] }
+M2 = Module.new { def a = 1; module_function; def b = 2; module_function :a }
+t { [M2.a, M2.b, M2.private_instance_methods(false).sort] }
+C1 = Class.new { def pub = priv; private; def priv = 7; public; def q = 1; protected; def w = 2; private attr_reader(:z); define_method(:dm) { 1 } }
+t { C1.new.pub }
+t { C1.new.priv }
+t { C1.new.w }
+t { [C1.public_instance_methods(false).sort, C1.private_instance_methods(false).sort, C1.protected_instance_methods(false)] }
+class C2; end
+C2.class_eval { private; def s = 1 }
+t { C2.new.s }
+C2.class_eval { def s2 = 1 }
+t { C2.new.s2 }
+S1 = Struct.new(:a) { private; def hid = 1 }
+t { S1.new(1).hid }
+class C4; private; [1].each { def n = 1; }; attr_accessor :at; end
+t { C4.new.n }
+t { C4.new.at }
+class C5; private; define_method(:dd) { 1 }; end
+t { C5.new.dd }
+module M9; def self.x = 1; def zed = 2; end; M9.send(:module_function, :zed); p M9.zed
+#==#
+t = {}; 256.times { |i| t[-i.chr] = -("%%%02X" % i) }
+s = "é~".dup.force_encoding(Encoding::ASCII_8BIT)
+p s.gsub(/[^*\-.0-9A-Z_a-z]/n, t), t[s[0]], s.gsub(/[^a]/n) { |m| t[m] || m.encoding.to_s }
+m = Module.new
+module Sch; class << self; Foo = 1; def f = Foo; end; Bar = 2; end
+p Sch.constants, Sch.f, (Sch::Foo rescue $!.class), Sch.singleton_class.constants(false), Sch.singleton_class::Foo
+x = "a\xff".dup; p x.scrub!, x, x.scrub!("?")
+class Ins; def inspect = "INS"; end
+begin; case Ins.new; in 5 then 1; end; rescue NoMatchingPatternError => e; p e.message; end
+begin; {a: Ins.new} => {a: 5}; rescue NoMatchingPatternError => e; p e.message; end
+begin; {a: Ins.new} => {b: 5}; rescue NoMatchingPatternError => e; p e.message; end
+p "a%".gsub("%", "%" => "\xC3".b), "a%".gsub("%", "%" => "\xC3".b).encoding
+x = +"%%"; x.gsub!("%", "%" => "\xC3".b); p x, x.encoding
+p "é%".b.gsub("%") { |m| m.encoding.to_s }, "é".b.sub("x", "y").encoding
+def t; yield; rescue NoMatchingPatternError => e; p e.message; end
+t { case "x"; in 1 then 1; in 2 then 2; end }
+t { case "x"; in 1 then 1; end }
+t { case [1, "a"]; in 1 then 1; in 2 then 2; end }
+t { case nil; in 1 then 1; in 2 then 2; end }
+#==#
+require "uri"
+def t; p yield; rescue Exception => e; puts "#{e.class}: #{e.message}"; end
+%w[http://a/b?c#d https://u:p@h:8443/x ftp://f/a;type=i mailto:a@b.c?subject=x ldap://l/dc=x?a?sub urn:x:y file:///etc/p //h/p ../x ws://h/c wss://h http://[::1]:80/x HTTP://Ex.COM/%7Efoo].each { |s| t { u = URI.parse(s); [u.class, u.scheme, u.userinfo, u.host, u.hostname, u.port, u.path, u.opaque, u.query, u.fragment, u.to_s, u.normalize.to_s] } }
+t { URI.parse("http://a b/") }
+t { URI.parse("http://a/b c") }
+t { URI("http://foo/%zz") }
+t { URI("http://a:xx/") }
+t { URI.join("http://a/b/c/d;p?q", "../g").to_s }
+t { ["g:h", "g", "./g", "g/", "/g", "//g", "?y", "g?y", "#s", ";x", "", ".", "..", "../../../g", "g;x=1/../y"].map { |r| URI.join("http://a/b/c/d;p?q", r).to_s } }
+t { URI.encode_www_form([["a", "1 2"], ["b", nil], ["c", ["x", "y"]], [:d, "é~*-._"]]) }
+t { URI.encode_www_form("a" => 1, "b" => [2, 3]) }
+t { URI.decode_www_form("a=1&b=%C3%A9+x&c&d=") }
+t { URI.encode_www_form_component("a b&é/~*") }
+t { URI.encode_uri_component("a b&é/~*") }
+t { URI.decode_uri_component("a%20b+c") }
+t { URI.decode_www_form_component("%zz") }
+t { URI.extract("see http://a.b/c and mailto:x@y.z ok", ["http"]) }
+t { URI.split("http://u@h:1/p?q#f") }
+t { URI::HTTP.build(host: "h", path: "/p", query: "q=1").to_s }
+t { URI::HTTP.build(host: "h", path: "p") }
+t { URI("http://h/p").request_uri + URI("http://h?x").request_uri + URI("http://h").path.inspect }
+t { u = URI("http://h/p"); u.host = "é"; u }
+t { u = URI("http://h/p"); u.path = "/q"; u.query = "a=b"; u.scheme = "https"; u.port = 1; u.to_s }
+t { URI("http://a/") == URI("http://a/") && URI("http://a/").eql?(URI("http://a/")) && { URI("http://a/") => 1 }[URI("http://a/")] }
+t { URI("http://a/b/c").route_to("http://a/b/d/e").to_s }
+t { URI("http://a/b") + "c" }
+t { URI("http://a/b").inspect }
+t { URI.scheme_list.keys.sort }
+t { URI("http://a/b").select(:host, :port) }
+t { URI::DEFAULT_PARSER.class }
+t { URI::RFC2396_PARSER.escape("a b[é]") }
+t { URI::RFC2396_PARSER.unescape("a%20b") }
+t { URI::MailTo.build(["a@b.c", ["subject=hi"]]).to_s }
+t { case URI("http://h:8/p"); in {host:, port:} then [host, port]; end } 
+t { "http://x/y z" =~ URI::DEFAULT_PARSER.make_regexp }
+t { URI("http://u:p@h/").user + URI("http://u:p@h/").password }
+t { URI.parse(nil) }
+t { URI(3) }
+t { URI("http://h/a").absolute? && URI("a").relative? && URI("http://h/a").hierarchical? }
+t { URI("http://h/a").dup.tap { |x| x.path = "/z" }.to_s }
+t { URI("x:y").opaque }
+t { URI.for("http", nil, "h", nil, nil, "/p", nil, nil, nil).to_s }
